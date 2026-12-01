@@ -213,6 +213,8 @@ Registrations are stored under `<apps-dir>/.catalog/{name}.json`. The bridge rev
 
 REST API (same auth rules): `/api/plugins/marketplaces`, `/api/plugins/catalog?q=…`, `/api/plugins/install`, `/api/plugins/installed/:id`, etc.
 
+**Tools view (Web Chat):** the **Tools** button at the bottom of the chat sidebar lists configured MCP servers and skills (click **Sessions** to go back). MCP rows show **OK** (green) or **Unavailable** (red) from a background `agent mcp list` check every 5 minutes (**Check now** runs it on demand); the **Tools** label turns red when any enabled server is unavailable. Disabling a server skips the check and writes it to the CLI's per-workspace `mcp-disabled.json`, so the agent does not load it. Skills can be uploaded as a file or pasted/edited in place (saved to `skills/<name>/SKILL.md` under the Cursor config dirs; plugin and Cursor skills are read-only). API (unauthenticated, like `/api/plugins/*`): `GET /api/tools`, `POST /api/tools/check`, `POST /api/tools/mcp/enabled`, `GET|PUT|DELETE /api/tools/skills/:name`. Disabled names persist in `tools-state.json` next to `sessions.log`.
+
 ### HTTPS with Tailscale (MagicDNS)
 
 Serve over HTTPS so browsers and clients trust the connection (e.g. `https://macbook.tail4048eb.ts.net:8765`):

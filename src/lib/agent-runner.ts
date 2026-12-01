@@ -12,6 +12,7 @@ import { applyAccountCliAuthEnv } from "./account-cli-auth.js";
 import { readCursorCliAuth } from "./cursor-account-snapshot.js";
 import { createRunConfigDir, type RunConfigDir } from "./run-config-dir.js";
 import { syncAccessTokenCacheForAuth } from "./token-cache.js";
+import { syncDisabledMcpForWorkspace } from "./tools-manager.js";
 
 function cacheTokenForAccount(configDir?: string): void {
   if (!configDir) return;
@@ -152,6 +153,7 @@ export function runAgentSync(
   signal?: AbortSignal,
   modelDisplayName?: string,
 ): Promise<AgentRunResult> {
+  syncDisabledMcpForWorkspace(config, workspaceDir);
   const runConfig = openRunConfig(configDir);
   const settle = (out: AgentRunResult) => {
     releaseAgentRun(configDir, tempDir, runConfig);
@@ -222,6 +224,7 @@ export function runAgentStream(
   onThoughtChunk?: StreamLineHandler,
   onContextWindowUsage?: (usage: ContextWindowUsage) => void,
 ): Promise<{ code: number; stderr: string }> {
+  syncDisabledMcpForWorkspace(config, workspaceDir);
   const runConfig = openRunConfig(configDir);
   const settle = (result: { code: number; stderr: string }) => {
     releaseAgentRun(configDir, tempDir, runConfig);
@@ -302,6 +305,7 @@ export async function startAgentToolSession(opts: {
   if (!opts.config.useAcp) {
     throw new Error("Structured tool passthrough requires ACP mode");
   }
+  syncDisabledMcpForWorkspace(opts.config, opts.workspaceDir);
   const runConfig = openRunConfig(opts.configDir);
   let invocation;
   try {

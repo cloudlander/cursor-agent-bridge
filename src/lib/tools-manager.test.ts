@@ -1,0 +1,166 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { testBridgeConfig } from "./test-bridge-config.js";
+import {
+  cursorProjectSlug,
+  deleteSkill,
+  describeMcpServer,
+  listMcpTools,
+  listSkills,
+  normalizeSkillContent,
+  parseFrontmatter,
+  parseMcpListOutput,
+  readSkill,
+  saveSkill,
+  summarizeTools,
+  syncDisabledMcpForWorkspace,
+} from "./tools-manager.js";
+
+describe("parseMcpListOutput", () => {
+  it("maps CLI statuses to health", () => {
+    const m = parseMcpListOutput(
+      "a: ready\nb: disabled\nc: requires_authentication\nd: error\n\nnoise line\n",
+    );
+    expect(m.get("a")).toEqual({ status: "ok" });
+    expect(m.get("b")).toEqual({ status: "disabled" });
+    expect(m.get("c")?.status).toBe("unavailable");
+    expect(m.get("c")?.detail).toBe("Requires authentication");
+    expect(m.get("d")?.status).toBe("unavailable");
+    expect(m.size).toBe(4);
+  });
+});
+
+describe("describeMcpServer", () => {
+  it("hides env and headers", () => {
+    expect(
+      describeMcpServer({ command: "node", args: ["x.js"], env: { TOKEN: "secret" } }),
+    ).toEqual({ transport: "stdio", detail: "node x.js" });
+    expect(
+      describeMcpServer({ url: "https://h.example/mcp?token=secret", headers: { a: "b" } }),
+    ).toEqual({ transport: "remote", detail: "https://h.example/mcp" });
+  });
+});
+
+describe("cursorProjectSlug", () => {
+  it("collapses non-alphanumeric runs", () => {
+    expect(
+      cursorProjectSlug("/nonexistent/.cai/home/.cursor-api-proxy/workspaces/ws_2d4f"),
+    ).toBe("nonexistent-cai-home-cursor-api-proxy-workspaces-ws-2d4f");
+  });
+});
+
+describe("parseFrontmatter", () => {
+  it("reads block scalars and quoted values", () => {
+    const fm = parseFrontmatter(
+      '---\nname: x\ndescription: >-\n  first line\n  second line\nother: "a \\"q\\""\n---\nbody',
+    );
+    expect(fm).toEqual({ name: "x", description: "first line second line", other: 'a "q"' });
+  });
+});
+
+describe("skill content", () => {
+  it("adds frontmatter when missing", () => {
+    const out = normalizeSkillContent("my-skill", "# Do it", "Use when testing");
+    expect(parseFrontmatter(out)).toEqual({ name: "my-skill", description: "Use when testing" });
+  });
+
+  it("requires a description or frontmatter", () => {
+    expect(() => normalizeSkillContent("my-skill", "# Do it")).toThrow(/description/);
+  });
+
+  it("rejects a mismatched frontmatter name", () => {
+    expect(() =>
+      normalizeSkillContent("a", "---\nname: b\ndescription: d\n---\nbody"),
+    ).toThrow(/must match/);
+  });
+});
+
+describe("tools on disk", () => {
+  let home: string;
+  let prevHome: string | undefined;
+
+  beforeEach(() => {
+    prevHome = process.env.HOME;
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "tools-manager-"));
+    process.env.HOME = home;
+  });
+
+  afterEach(() => {
+    process.env.HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  function config() {
+    fs.mkdirSync(path.join(home, "state"), { recursive: true });
+    return testBridgeConfig({
+      sessionsLogPath: path.join(home, "state", "sessions.log"),
+      workspace: path.join(home, "ws"),
+      configDirs: [path.join(home, ".cursor")],
+    });
+  }
+
+  it("saves, lists, reads and deletes a custom skill", () => {
+    const cfg = config();
+    saveSkill(cfg, "my-skill", "# Steps", "Use when testing");
+    const listed = listSkills().find((s) => s.name === "my-skill");
+    expect(listed).toMatchObject({ source: "user", editable: true, description: "Use when testing" });
+    expect(readSkill("my-skill").content).toContain("# Steps");
+    deleteSkill(cfg, "my-skill");
+    expect(listSkills().some((s) => s.name === "my-skill")).toBe(false);
+  });
+
+  it("does not overwrite a skill owned by a plugin", () => {
+    const cfg = config();
+    const dir = path.join(home, ".cursor", "skills", "owned");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: owned\ndescription: d\n---\n");
+    fs.writeFileSync(path.join(dir, ".cursor-api-proxy-owner"), "mkt/plugin\n");
+    expect(() => saveSkill(cfg, "owned", "x", "d")).toThrow(/managed/);
+    expect(() => deleteSkill(cfg, "owned")).toThrow(/managed/);
+  });
+
+  it("rejects bad skill names", () => {
+    expect(() => saveSkill(config(), "../evil", "x", "d")).toThrow(/skill name/);
+  });
+
+  it("lists MCP servers with disabled state and summarizes health", () => {
+    const cfg = config();
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { one: { command: "x" }, "plugin-p-two": { url: "https://a/b" } } }),
+    );
+    fs.writeFileSync(
+      path.join(home, "state", "tools-state.json"),
+      JSON.stringify({ version: 1, disabledMcps: ["one"] }),
+    );
+    const mcp = listMcpTools(cfg);
+    expect(mcp.map((m) => [m.name, m.enabled, m.status, m.source])).toEqual([
+      ["one", false, "disabled", "user"],
+      ["plugin-p-two", true, "unknown", "plugin"],
+    ]);
+    expect(summarizeTools(mcp).overall).toBe("unknown");
+    expect(
+      summarizeTools([{ ...mcp[1], status: "unavailable" }]).unavailable,
+    ).toEqual(["plugin-p-two"]);
+  });
+
+  it("adds disabled servers to a workspace's CLI disabled list without removing others", () => {
+    const cfg = config();
+    const ws = path.join(home, "ws");
+    fs.mkdirSync(ws, { recursive: true });
+    const file = path.join(home, ".cursor", "projects", cursorProjectSlug(ws), "mcp-disabled.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(["cli-disabled"]));
+    fs.writeFileSync(
+      path.join(home, "state", "tools-state.json"),
+      JSON.stringify({ version: 1, disabledMcps: ["one"] }),
+    );
+    syncDisabledMcpForWorkspace(cfg, ws);
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).sort()).toEqual(["cli-disabled", "one"]);
+  });
+});

@@ -52,7 +52,7 @@ function matchInstalledPluginRoute(pathname: string): InstalledRoute | null {
   }
 }
 
-function checkMutationOrigin(req: http.IncomingMessage): void {
+export function checkMutationOrigin(req: http.IncomingMessage): void {
   const origin = req.headers.origin;
   if (!origin) return;
   const host = req.headers.host;

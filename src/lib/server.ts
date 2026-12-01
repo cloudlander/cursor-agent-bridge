@@ -21,6 +21,7 @@ import {
 } from "./dynamic-app-supervisor.js";
 import { startUpstreamSyncScheduler } from "./upstream-sync.js";
 import { startPluginsUiBackgroundInit } from "./plugins/manager.js";
+import { startToolsMonitor } from "./tools-manager.js";
 import { attachTerminalWebSocket } from "./terminal-ws.js";
 
 function acpLauncherLabel(acpArgs: string[]): string {
@@ -309,6 +310,7 @@ async function startSingleServer(opts: BridgeServerOptions): Promise<BridgeHttpS
           startDynamicAppSupervisor(appsDirOf(config));
           startUpstreamSyncScheduler(config);
           startPluginsUiBackgroundInit(config);
+          startToolsMonitor(config);
         }
       });
     };
