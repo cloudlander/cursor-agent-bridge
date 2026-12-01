@@ -83,6 +83,7 @@
   const MIGRATED_KEY = 'cursor-bridge-chat-migrated';
   const FOLDS_KEY = 'cursor-bridge-chat-folds';
   const CURRENT_WS_KEY = 'cursor-bridge-chat-workspace';
+  const SHOW_ARCHIVED_KEY = 'cursor-bridge-chat-show-archived';
   const GROUP_ORDER = ['Pinned', 'Today', 'Yesterday', 'Previous 7 days', 'Previous 30 days', 'Older'];
 
   const SOURCE_LABELS = {
@@ -135,6 +136,7 @@
     streams: new Map(),
     searchQuery: '',
     activeOnly: false,
+    showArchived: (() => { try { return localStorage.getItem(SHOW_ARCHIVED_KEY) === '1'; } catch { return false; } })(),
     sourceFilter: '',
     stickToBottom: true,
     paintScheduled: false,
@@ -1532,9 +1534,15 @@
       if (!cur) {
         state.workspaces.push(ws);
         changed = true;
-      } else if (cur.name !== ws.name) {
-        cur.name = ws.name;
-        changed = true;
+      } else {
+        if (cur.name !== ws.name) {
+          cur.name = ws.name;
+          changed = true;
+        }
+        if (!!cur.archived !== !!ws.archived) {
+          cur.archived = !!ws.archived;
+          changed = true;
+        }
       }
     }
     if (typeof data.apiWorkspaceId === 'string' && data.apiWorkspaceId !== state.apiWorkspaceId) {
@@ -1904,6 +1912,23 @@
         : 'Show only active (generating) sessions, expanded';
   }
 
+  function syncShowArchivedButton() {
+    const btn = $('chat-show-archived');
+    if (!btn) return;
+    const on = state.showArchived;
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.title = on ? 'Hide archived workspaces' : 'Show archived workspaces';
+    btn.setAttribute('aria-label', btn.title);
+  }
+
+  function toggleShowArchived() {
+    state.showArchived = !state.showArchived;
+    try { localStorage.setItem(SHOW_ARCHIVED_KEY, state.showArchived ? '1' : '0'); } catch { /* ignore */ }
+    syncShowArchivedButton();
+    renderThreadList();
+    if (state.showArchived) void loadUnloadedWorkspaces().then(renderThreadList);
+  }
+
   function toggleActiveFilter() {
     state.activeOnly = !state.activeOnly;
     syncActiveFilterButton();
@@ -2010,6 +2035,8 @@
     let anyMatch = false;
 
     for (const ws of state.workspaces) {
+      // Archived workspaces only appear while searching, when "show archived" is on, or while one is open.
+      if (ws.archived && !q && !state.showArchived && ws.id !== state.currentWorkspaceId) continue;
       const loaded = state.loadedWorkspaces.has(ws.id);
       const workspaceHit = workspaceMatchesSearch(ws, q);
       const sessions = sessionsForWorkspace(ws.id)
@@ -2045,6 +2072,13 @@
         }, '📝'),
         ws.isDefault ? null : el('button', {
           type: 'button',
+          class: 'chat-thread-btn',
+          title: ws.archived ? 'Unarchive workspace' : 'Archive workspace',
+          'aria-label': ws.archived ? 'Unarchive workspace' : 'Archive workspace',
+          onclick: e => { e.stopPropagation(); void setWorkspaceArchived(ws, !ws.archived); },
+        }, ws.archived ? '📤' : '📦'),
+        ws.isDefault ? null : el('button', {
+          type: 'button',
           class: 'chat-thread-btn danger',
           title: 'Delete workspace',
           onclick: e => { e.stopPropagation(); void deleteWorkspace(ws.id); },
@@ -2073,6 +2107,7 @@
         ws.id === state.apiWorkspaceId
           ? el('span', { class: 'chat-workspace-api-badge', title: 'API requests run in this workspace' }, 'API')
           : null,
+        ws.archived ? el('span', { class: 'chat-workspace-api-badge chat-workspace-archived-badge', title: 'Archived workspace' }, 'Archived') : null,
         count == null ? null : el('span', { class: 'chat-fold-count' }, String(count)),
         actions,
       );
@@ -2415,6 +2450,25 @@
     } catch (e) {
       toast(e.message || 'Could not load AGENTS.md');
       if (backdrop.isConnected) close();
+    }
+  }
+
+  async function setWorkspaceArchived(ws, archived) {
+    if (ws.isDefault) return;
+    try {
+      const r = await withSessionSyncPaused(() => apiFetch(`/api/workspaces/${encodeURIComponent(ws.id)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived }),
+      }));
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data?.error?.message || (archived ? 'Archive failed' : 'Unarchive failed'));
+      ws.archived = !!data.workspace?.archived;
+      if (archived && state.currentWorkspaceId === ws.id) await activateWorkspace('default');
+      else renderThreadList();
+      toast(archived ? `Archived "${ws.name}"` : `Unarchived "${ws.name}"`);
+    } catch (e) {
+      toast(e.message || 'Could not update workspace');
     }
   }
 
@@ -2848,7 +2902,7 @@
   /** Modal listing every workspace except `fromId`; resolves to a workspace id, 'new', or null. */
   function pickMoveTarget(fromId) {
     return new Promise(resolve => {
-      const targets = state.workspaces.filter(w => w.id !== fromId);
+      const targets = state.workspaces.filter(w => w.id !== fromId && !w.archived);
       let backdrop;
       const finish = value => {
         document.removeEventListener('keydown', onKey, true);
@@ -4846,6 +4900,8 @@
     $('chat-export')?.addEventListener('click', exportThread);
     $('chat-theme')?.addEventListener('click', toggleTheme);
     $('chat-active-filter')?.addEventListener('click', toggleActiveFilter);
+    $('chat-show-archived')?.addEventListener('click', toggleShowArchived);
+    syncShowArchivedButton();
     $('chat-source-filter')?.addEventListener('click', toggleSourceFilter);
     $('chat-backdrop')?.addEventListener('click', () => setSidebar(false));
     $('chat-sidebar-toggle')?.addEventListener('click', () => setSidebar(!sidebarOpen()));

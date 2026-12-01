@@ -19,6 +19,8 @@ export type WorkspaceRecord = {
   dirName: string | null;
   isDefault: boolean;
   createdAt: number;
+  /** Hidden from the sidebar list but still searchable; the default workspace is never archived. */
+  archived?: boolean;
 };
 
 type RegistryFile = {
@@ -105,8 +107,9 @@ function isRecord(value: unknown): value is WorkspaceRecord {
   const row = value as WorkspaceRecord;
   if (typeof row.id !== "string" || !isWorkspaceId(row.id)) return false;
   if (typeof row.name !== "string" || !row.name.trim() || row.name.length > NAME_MAX) return false;
+  if (row.archived !== undefined && typeof row.archived !== "boolean") return false;
   if (row.isDefault) {
-    return row.id === DEFAULT_WORKSPACE_ID && row.dirName == null;
+    return row.id === DEFAULT_WORKSPACE_ID && row.dirName == null && !row.archived;
   }
   return row.dirName === row.id && WORKSPACE_ID_RE.test(row.id);
 }
@@ -395,6 +398,29 @@ export async function renameWorkspace(
   });
 }
 
+/** Archived workspaces stay fully functional; only the sidebar list hides them. */
+export async function setWorkspaceArchived(
+  config: BridgeConfig,
+  id: string,
+  archived: unknown,
+): Promise<WorkspaceRecord> {
+  if (typeof archived !== "boolean") throw new Error("archived must be a boolean");
+  if (id === DEFAULT_WORKSPACE_ID) throw new Error("The default workspace cannot be archived");
+  if (!isWorkspaceId(id)) throw new Error("Workspace not found");
+  return registryMutex.run(() => {
+    const records = readRegistrySync(config);
+    const record = records.find((row) => row.id === id);
+    if (!record || record.isDefault) throw new Error("Workspace not found");
+    if (archived && readStoredApiWorkspaceId(workspacesRegistryPath(config)) === id) {
+      throw new Error("Workspace is used for API requests; choose another API workspace before archiving it");
+    }
+    if (archived) record.archived = true;
+    else delete record.archived;
+    writeRegistrySync(workspacesRegistryPath(config), records);
+    return record;
+  });
+}
+
 export async function deleteWorkspace(
   config: BridgeConfig,
   id: string,
@@ -624,15 +650,18 @@ export async function handleWorkspaceApi(
   }
 
   if (req.method === "PATCH") {
-    let body: { name?: unknown };
+    let body: { name?: unknown; archived?: unknown };
     try {
-      body = JSON.parse(await readBody(req)) as { name?: unknown };
+      body = JSON.parse(await readBody(req)) as { name?: unknown; archived?: unknown };
     } catch {
       json(res, 400, { error: { message: "Invalid JSON", code: "invalid_json" } });
       return;
     }
     try {
-      const workspace = await renameWorkspace(config, id, body.name);
+      const workspace =
+        body.archived !== undefined
+          ? await setWorkspaceArchived(config, id, body.archived)
+          : await renameWorkspace(config, id, body.name);
       json(res, 200, { workspace });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Invalid workspace";

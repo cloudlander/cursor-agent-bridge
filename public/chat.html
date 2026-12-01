@@ -40,15 +40,18 @@
           <button type="button" class="btn small chat-new-workspace" id="chat-new-workspace">+ New workspace</button>
           <button type="button" class="btn small chat-workspace-templates" id="chat-workspace-templates" title="Workspace template" aria-label="Workspace templates">📋</button>
         </div>
-        <input
-          type="search"
-          id="chat-search"
-          class="chat-search"
-          placeholder="Search chats & workspaces…"
-          title="Search chats and workspaces (Ctrl/Cmd+K)"
-          aria-label="Search chats and workspaces"
-          autocomplete="off"
-        />
+        <div class="chat-search-row">
+          <input
+            type="search"
+            id="chat-search"
+            class="chat-search"
+            placeholder="Search chats & workspaces…"
+            title="Search chats and workspaces (Ctrl/Cmd+K)"
+            aria-label="Search chats and workspaces"
+            autocomplete="off"
+          />
+          <button type="button" class="btn small chat-show-archived" id="chat-show-archived" title="Show archived workspaces" aria-label="Show archived workspaces" aria-pressed="false">📦</button>
+        </div>
       </div>
       <section class="chat-tools-view" id="chat-tools-view" aria-label="Tools" hidden></section>
       <ul class="chat-thread-list" id="chat-thread-list"></ul>

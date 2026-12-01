@@ -14,6 +14,7 @@ import {
   renameWorkspace,
   resolveAgentWorkspace,
   setApiWorkspace,
+  setWorkspaceArchived,
   userWorkspacesRoot,
   writeWorkspaceAgentsMd,
 } from "./workspaces.js";
@@ -134,6 +135,37 @@ describe("workspace registry", () => {
         fromWebChat: false,
       }),
     ).rejects.toThrow(/configured workspace base/);
+  });
+});
+
+describe("workspace archive", () => {
+  it("archives and restores user workspaces without changing how they resolve", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    const lab = await createWorkspace(config, "Lab");
+
+    expect((await setWorkspaceArchived(config, lab.id, true)).archived).toBe(true);
+    const listed = await listWorkspaces(config);
+    expect(listed.find((row) => row.id === lab.id)?.archived).toBe(true);
+    const viaHeader = await resolveAgentWorkspace(config, { headerWs: lab.id, chatOnly: false, fromWebChat: false });
+    expect(viaHeader.record.id).toBe(lab.id);
+
+    const restored = await setWorkspaceArchived(config, lab.id, false);
+    expect(restored.archived).toBeUndefined();
+    expect((await listWorkspaces(config)).find((row) => row.id === lab.id)?.archived).toBeUndefined();
+  });
+
+  it("rejects the default workspace, unknown ids, bad values and the API workspace", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    const lab = await createWorkspace(config, "Lab");
+    await expect(setWorkspaceArchived(config, "default", true)).rejects.toThrow(/cannot be archived/);
+    await expect(setWorkspaceArchived(config, "ws_0123456789abcdef", true)).rejects.toThrow("Workspace not found");
+    await expect(setWorkspaceArchived(config, lab.id, "yes")).rejects.toThrow(/boolean/);
+    await setApiWorkspace(config, lab.id);
+    await expect(setWorkspaceArchived(config, lab.id, true)).rejects.toThrow(/API requests/);
   });
 });
 
