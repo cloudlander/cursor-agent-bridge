@@ -37,6 +37,8 @@ export type CursorAccountDashboardEntry = {
   email?: string;
   displayName?: string;
   authenticated: boolean;
+  /** Set by the dashboard API: skipped by the pool and the web chat switcher. */
+  disabled?: boolean;
   tokenAvailable: boolean;
   planDescription?: string;
   subscription?: {

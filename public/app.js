@@ -459,11 +459,26 @@
           onclick: () => void removeCursorAccount(acc),
         }, 'Remove')
         : null;
+      const canToggleDisabled = acc.configDir && acc.name !== '(none)';
+      const disabledToggle = canToggleDisabled
+        ? el('label', {
+          class: 'muted-text',
+          style: 'display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer;',
+          title: 'Disabled accounts are hidden from the Chat account switcher and skipped by the API account pool',
+        },
+        el('input', {
+          type: 'checkbox',
+          ...(acc.disabled ? { checked: '' } : {}),
+          onchange: (e) => void setCursorAccountDisabled(acc, e.target.checked, e.target),
+        }),
+        'Disabled')
+        : null;
+      if (acc.disabled) headBits.push('(disabled)');
       const head = el('div', {
         style: 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 6px;',
       },
         el('div', { style: 'font-weight: 600;' }, headBits.join(' · ')),
-        removeBtn,
+        el('div', { style: 'display: flex; align-items: center; gap: 10px;' }, disabledToggle, removeBtn),
       );
 
       if (acc.error) {
@@ -738,6 +753,28 @@
       $('cursor-account-summary').textContent = '';
       $('cursor-account-body').replaceChildren(el('div', { class: 'empty' }, `Error: ${e.message}`));
     }
+  }
+
+  async function setCursorAccountDisabled(acc, disabled, input) {
+    try {
+      const r = await fetch(
+        typeof bridgePath === 'function' ? bridgePath('/api/cursor-account/disabled') : '/api/cursor-account/disabled',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ configDir: acc.configDir, disabled }),
+        },
+      );
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(data.error || `${r.status} ${r.statusText}`);
+      }
+      toast(disabled ? 'Account disabled' : 'Account enabled', 'ok');
+    } catch (e) {
+      if (input) input.checked = !disabled;
+      toast(`Update failed: ${e.message}`, 'err');
+    }
+    await refreshCursorAccount();
   }
 
   async function removeCursorAccount(acc) {

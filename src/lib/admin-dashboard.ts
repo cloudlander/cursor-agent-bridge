@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "./config.js";
 import { computeSessionStats, readLastLines } from "./session-log.js";
 import {
+  configDirsForAccountUsage,
   fetchCursorAccountSnapshot,
   type CursorAccountDashboardSnapshot,
 } from "./cursor-account-snapshot.js";
@@ -22,6 +23,7 @@ import {
   workspaceFileMatches,
 } from "./workspace-file.js";
 import { removeManagedAccount } from "./account-registry.js";
+import { isAccountDisabled, setAccountDisabled } from "./account-disabled.js";
 import {
   cancelAgentLoginSession,
   consumeAgentLoginSession,
@@ -390,6 +392,7 @@ export function adminDashboardMatches(
   if (req.method === "POST" && pathname === "/api/agent-login") return true;
   if (req.method === "POST" && pathname === "/api/agent-login/cancel") return true;
   if (req.method === "DELETE" && pathname === "/api/cursor-account") return true;
+  if (req.method === "POST" && pathname === "/api/cursor-account/disabled") return true;
   if (req.method === "POST" && pathname === "/api/apps/deploy") return true;
   if (upstreamSyncApiMatches(req)) return true;
   if (workspaceApiMatches(req)) return true;
@@ -598,12 +601,64 @@ export function handleAdminDashboard(
       if (!result.ok) {
         return json(res, 400, { error: result.error });
       }
+      setAccountDisabled(configDir, false);
       accountUsageCache = undefined;
       json(res, 200, { ok: true });
     });
     return;
   }
+  if (req.method === "POST" && pathname === "/api/cursor-account/disabled") {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body: { configDir?: string; disabled?: unknown } = {};
+      try {
+        body = JSON.parse(raw || "{}") as typeof body;
+      } catch {
+        return json(res, 400, { error: "invalid json" });
+      }
+      const configDir = String(body.configDir ?? "").trim();
+      if (!configDir) {
+        return json(res, 400, { error: "configDir is required" });
+      }
+      if (typeof body.disabled !== "boolean") {
+        return json(res, 400, { error: "disabled must be a boolean" });
+      }
+      const target = path.resolve(configDir);
+      const known = configDirsForAccountUsage(config.configDirs).map((d) =>
+        path.resolve(d),
+      );
+      if (!known.includes(target)) {
+        return json(res, 404, { error: "Unknown account" });
+      }
+      if (
+        body.disabled &&
+        !known.some((d) => d !== target && !isAccountDisabled(d))
+      ) {
+        return json(res, 400, {
+          error: "Cannot disable the only enabled Cursor account",
+        });
+      }
+      try {
+        setAccountDisabled(target, body.disabled);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return json(res, 500, { error: msg });
+      }
+      json(res, 200, { ok: true, disabled: body.disabled });
+    });
+    return;
+  }
   if (req.method === "GET" && pathname === "/api/cursor-account") {
+    const withDisabled = (
+      snapshot: CursorAccountDashboardSnapshot,
+    ): CursorAccountDashboardSnapshot => ({
+      ...snapshot,
+      accounts: snapshot.accounts.map((a) => ({
+        ...a,
+        disabled: isAccountDisabled(a.configDir),
+      })),
+    });
     const cacheKey = config.configDirs.join("\0");
     const now = Date.now();
     if (
@@ -612,7 +667,7 @@ export function handleAdminDashboard(
       now - Date.parse(accountUsageCache.snapshot.fetchedAt) <
         ACCOUNT_USAGE_CACHE_MS
     ) {
-      return json(res, 200, accountUsageCache.snapshot);
+      return json(res, 200, withDisabled(accountUsageCache.snapshot));
     }
     void fetchCursorAccountSnapshot(
       config.configDirs,
@@ -620,7 +675,7 @@ export function handleAdminDashboard(
     )
       .then((snapshot) => {
         accountUsageCache = { key: cacheKey, snapshot };
-        json(res, 200, snapshot);
+        json(res, 200, withDisabled(snapshot));
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
