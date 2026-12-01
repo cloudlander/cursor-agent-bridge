@@ -13,6 +13,7 @@ import {
 } from "./cursor-account-snapshot.js";
 import { chatApiMatches, handleChatApi } from "./chat-api.js";
 import { handleWorkspaceApi, workspaceApiMatches } from "./workspaces.js";
+import { handleWorkspaceTemplatesApi, workspaceTemplatesApiMatches } from "./workspace-templates.js";
 import { handlePluginApi, pluginApiMatches } from "./plugins/plugin-api.js";
 import { handleToolsApi, toolsApiMatches } from "./tools-api.js";
 import {
@@ -397,6 +398,7 @@ export function adminDashboardMatches(
   if (req.method === "POST" && pathname === "/api/apps/deploy") return true;
   if (upstreamSyncApiMatches(req)) return true;
   if (workspaceApiMatches(req)) return true;
+  if (workspaceTemplatesApiMatches(req)) return true;
   if (toolsApiMatches(req)) return true;
   if (chatApiMatches(req)) return true;
   if (terminalApiMatches(req)) return true;
@@ -445,6 +447,10 @@ export function handleAdminDashboard(
   }
   if (workspaceApiMatches(req)) {
     void handleWorkspaceApi(req, res, config);
+    return;
+  }
+  if (workspaceTemplatesApiMatches(req)) {
+    void handleWorkspaceTemplatesApi(req, res, config);
     return;
   }
   if (toolsApiMatches(req)) {

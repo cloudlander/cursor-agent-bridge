@@ -548,6 +548,16 @@ describe("per-workspace chat stores", () => {
       assistantText: "ok",
       cwd: path.join(config.workspace, "sub"),
     });
+    const { userWorkspacesRoot } = await import("./workspaces.js");
+    const researchDir = path.join(userWorkspacesRoot(config), research.id);
+    fs.mkdirSync(researchDir, { recursive: true });
+    await recordApiSession(config, {
+      api: "chat",
+      apiPath: "/v1/chat/completions",
+      messages: [{ role: "user", content: "to research" }],
+      assistantText: "ok",
+      cwd: researchDir,
+    });
     const def = await listChatSessions(config, { workspaceId: "default" });
     const other = await listChatSessions(config, { workspaceId: research.id });
     expect(def.threads.map((t) => t.id)).toEqual(["a"]);
@@ -555,7 +565,8 @@ describe("per-workspace chat stores", () => {
     expect(other.threads.map((t) => t.id)).toEqual(["b"]);
     expect(other.activeId).toBe("b");
     expect(def.sessions.some((s) => s.source === "api" && s.cwd?.endsWith("sub"))).toBe(true);
-    expect(other.sessions.some((s) => s.source === "api")).toBe(false);
+    expect(def.sessions.filter((s) => s.source === "api")).toHaveLength(1);
+    expect(other.sessions.filter((s) => s.source === "api").map((s) => s.cwd)).toEqual([researchDir]);
   });
 
   it("updates one API session across turns of a tool-calling conversation", async () => {

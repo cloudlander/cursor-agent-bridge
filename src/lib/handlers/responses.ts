@@ -51,7 +51,7 @@ import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveRequestMode } from "../resolve-mode.js";
 import { sanitizeMessages } from "../sanitize.js";
-import { resolveWorkspace } from "../workspace.js";
+import { resolveAgentWorkspace } from "../workspaces.js";
 import {
   fitPromptToWinCmdline,
   warnPromptTruncated,
@@ -741,7 +741,11 @@ export async function handleResponses(
   let workspaceDir: string;
   let tempDir: string | undefined;
   try {
-    const ws = resolveWorkspace(config, headerWs, effectiveChatOnly);
+    const ws = await resolveAgentWorkspace(config, {
+      headerWs,
+      chatOnly: effectiveChatOnly,
+      fromWebChat: false,
+    });
     workspaceDir = ws.workspaceDir;
     tempDir = ws.tempDir;
   } catch (e) {

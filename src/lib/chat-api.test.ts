@@ -345,4 +345,77 @@ describe("chat API", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("moves and deletes workspace entries named after the chat", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-named-"));
+    tmpDirs.push(dir);
+    const isolatedHome = path.join(dir, "home");
+    fs.mkdirSync(isolatedHome, { recursive: true });
+    const prevHome = process.env.HOME;
+    process.env.HOME = isolatedHome;
+    const config = testConfig(dir);
+    const toolSessions = { closeAll: async () => undefined } as ToolSessionRegistry;
+    const server = http.createServer(
+      createRequestListener({ version: "test", config }, { toolSessions }),
+    );
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const port = (server.address() as { port: number }).port;
+    const json = { "content-type": "application/json" };
+
+    try {
+      fs.mkdirSync(path.join(dir, "Report-data"));
+      fs.writeFileSync(path.join(dir, "Report-data", "a.txt"), "a");
+      fs.writeFileSync(path.join(dir, "Report.md"), "md");
+      fs.writeFileSync(path.join(dir, "report.md"), "lower");
+      fs.writeFileSync(path.join(dir, "Other.md"), "other");
+      const mk = (id: string, title: string) => ({
+        id,
+        source: "web",
+        title,
+        pinned: false,
+        createdAt: 1,
+        updatedAt: 2,
+        model: "",
+        mode: "agent",
+        messages: [],
+      });
+      await fetchJson(port, "/api/chat/threads", {
+        method: "PUT",
+        headers: json,
+        body: JSON.stringify({
+          activeId: "t1",
+          threads: [mk("t1", "Report"), mk("t2", "Other")],
+        }),
+      });
+      const ws = (
+        await fetchJson(port, "/api/workspaces", {
+          method: "POST",
+          headers: json,
+          body: JSON.stringify({ name: "Target" }),
+        })
+      ).body as { workspace: { id: string } };
+      const wsId = ws.workspace.id;
+
+      const moved = await fetchJson(port, "/api/chat/move", {
+        method: "POST",
+        headers: json,
+        body: JSON.stringify({ threadId: "t1", fromWorkspaceId: "default", toWorkspaceId: wsId }),
+      });
+      expect((moved.body as { movedNamedEntries: number }).movedNamedEntries).toBe(2);
+      expect(fs.existsSync(path.join(dir, "Report.md"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, "Report-data"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, "report.md"))).toBe(true);
+      expect(fs.existsSync(path.join(dir, "Other.md"))).toBe(true);
+
+      const del = await fetchJson(port, "/api/chat/threads/t2?workspaceId=default", {
+        method: "DELETE",
+      });
+      expect(del.status).toBe(200);
+      expect(fs.existsSync(path.join(dir, "Other.md"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, "report.md"))).toBe(true);
+    } finally {
+      process.env.HOME = prevHome;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

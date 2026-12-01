@@ -33,7 +33,7 @@ import {
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { parseExecutionModeFromRequest } from "../execution-mode.js";
-import { resolveWorkspace } from "../workspace.js";
+import { resolveAgentWorkspace } from "../workspaces.js";
 import {
   buildBridgeContextPreamble,
   BRIDGE_AGENT_PROMPT_SEPARATOR,
@@ -207,7 +207,11 @@ export async function handleCompletions(
   let workspaceDir: string;
   let tempDir: string | undefined;
   try {
-    const ws = resolveWorkspace(config, headerWs, effectiveChatOnly);
+    const ws = await resolveAgentWorkspace(config, {
+      headerWs,
+      chatOnly: effectiveChatOnly,
+      fromWebChat: false,
+    });
     workspaceDir = ws.workspaceDir;
     tempDir = ws.tempDir;
   } catch (e) {

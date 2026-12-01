@@ -4,8 +4,10 @@ import * as path from "node:path";
 import type * as http from "node:http";
 
 import type { BridgeConfig } from "./config.js";
-import { json, readBody } from "./http.js";
+import { BodyTooLargeError, json, readBody, readBodyLimited } from "./http.js";
 import { resolveWorkspace } from "./workspace.js";
+import { getWorkspaceTemplate } from "./workspace-templates.js";
+import { abortWebGeneration, listActiveGenerations } from "./web-chat-generation.js";
 
 export const DEFAULT_WORKSPACE_ID = "default";
 const WORKSPACE_ID_RE = /^ws_[0-9a-f]{16}$/;
@@ -22,6 +24,8 @@ export type WorkspaceRecord = {
 type RegistryFile = {
   version: 1;
   workspaces: WorkspaceRecord[];
+  /** Workspace that `/v1/*` API requests run in. Missing or unknown means the default workspace. */
+  apiWorkspaceId?: string;
 };
 
 class RegistryMutex {
@@ -114,12 +118,28 @@ function sortRecords(records: WorkspaceRecord[]): WorkspaceRecord[] {
   });
 }
 
-function writeRegistrySync(filePath: string, records: WorkspaceRecord[]): void {
+/** `apiWorkspaceId` undefined keeps the stored value; pass `null` to clear it. */
+function writeRegistrySync(
+  filePath: string,
+  records: WorkspaceRecord[],
+  apiWorkspaceId?: string | null,
+): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const payload: RegistryFile = { version: 1, workspaces: sortRecords(records) };
+  const apiId = apiWorkspaceId === undefined ? readStoredApiWorkspaceId(filePath) : apiWorkspaceId;
+  if (apiId) payload.apiWorkspaceId = apiId;
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
   fs.renameSync(tmp, filePath);
+}
+
+function readStoredApiWorkspaceId(filePath: string): string | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<RegistryFile>;
+    return typeof parsed.apiWorkspaceId === "string" ? parsed.apiWorkspaceId : null;
+  } catch {
+    return null;
+  }
 }
 
 function readRegistrySync(config: BridgeConfig): WorkspaceRecord[] {
@@ -142,6 +162,26 @@ function readRegistrySync(config: BridgeConfig): WorkspaceRecord[] {
 
 export async function listWorkspaces(config: BridgeConfig): Promise<WorkspaceRecord[]> {
   return registryMutex.run(() => readRegistrySync(config));
+}
+
+/** Id of the workspace API requests run in; falls back to the default workspace when unset or deleted. */
+export async function getApiWorkspaceId(config: BridgeConfig): Promise<string> {
+  return registryMutex.run(() => {
+    const records = readRegistrySync(config);
+    const stored = readStoredApiWorkspaceId(workspacesRegistryPath(config));
+    return stored && records.some((row) => row.id === stored) ? stored : DEFAULT_WORKSPACE_ID;
+  });
+}
+
+export async function setApiWorkspace(config: BridgeConfig, id: unknown): Promise<WorkspaceRecord> {
+  if (typeof id !== "string" || !isWorkspaceId(id)) throw new Error("Workspace not found");
+  return registryMutex.run(() => {
+    const records = readRegistrySync(config);
+    const record = records.find((row) => row.id === id);
+    if (!record) throw new Error("Workspace not found");
+    writeRegistrySync(workspacesRegistryPath(config), records, record.isDefault ? null : record.id);
+    return record;
+  });
 }
 
 export async function getWorkspace(
@@ -225,8 +265,43 @@ export type ResolvedAgentWorkspace = {
 };
 
 /**
- * Web chat resolves cwd from a workspace id. API clients keep using
- * `X-Cursor-Workspace`, which must stay under `config.workspace`.
+ * Resolve an `X-Cursor-Workspace` value that is not an absolute path: a workspace
+ * id or a workspace name (case-insensitive). Unknown or ambiguous values throw.
+ */
+async function resolveNamedWorkspace(
+  config: BridgeConfig,
+  value: string,
+): Promise<ResolvedAgentWorkspace> {
+  const records = await listWorkspaces(config);
+  let record = records.find((row) => row.id === value);
+  if (!record) {
+    const lower = value.toLowerCase();
+    const matches = records.filter((row) => row.name.toLowerCase() === lower);
+    if (matches.length > 1) {
+      throw new Error(
+        `X-Cursor-Workspace "${value}" matches more than one workspace; use the workspace id or an absolute path`,
+      );
+    }
+    record = matches[0];
+  }
+  if (!record) {
+    throw new Error(
+      `X-Cursor-Workspace "${value}" is neither an absolute path nor the name of a valid workspace`,
+    );
+  }
+  const workspaceDir =
+    record.isDefault || !record.dirName
+      ? path.resolve(config.workspace)
+      : ensureUserWorkspaceDir(config, record);
+  return { record, workspaceDir };
+}
+
+/**
+ * Web chat resolves cwd from a workspace id. API clients run in the workspace
+ * selected for API requests, unless they send `X-Cursor-Workspace`, which wins.
+ * The header is either an absolute directory path (must exist and stay under
+ * `config.workspace`) or a workspace id/name from the registry. Anything else is
+ * rejected, even in chat-only mode. The agent always runs in the absolute path.
  * Chat-only mode still uses a temp directory.
  */
 export async function resolveAgentWorkspace(
@@ -238,35 +313,45 @@ export async function resolveAgentWorkspace(
     fromWebChat: boolean;
   },
 ): Promise<ResolvedAgentWorkspace> {
+  let record = await resolveWorkspaceRecord(
+    config,
+    opts.fromWebChat ? opts.workspaceId : await getApiWorkspaceId(config),
+  );
+  const rawHeader = Array.isArray(opts.headerWs) ? opts.headerWs[0] : opts.headerWs;
+  const header = typeof rawHeader === "string" ? rawHeader.trim() : "";
+  let headerDir: string | undefined;
+  if (!opts.fromWebChat && header) {
+    if (path.isAbsolute(header)) {
+      headerDir = resolveWorkspace(config, header, false).workspaceDir;
+    } else {
+      const named = await resolveNamedWorkspace(config, header);
+      record = named.record;
+      headerDir = named.workspaceDir;
+    }
+  }
   if (opts.chatOnly) {
-    const record = opts.fromWebChat
-      ? await resolveWorkspaceRecord(config, opts.workspaceId)
-      : await resolveWorkspaceRecord(config, undefined);
-    const ws = resolveWorkspace(
-      config,
-      opts.fromWebChat ? undefined : opts.headerWs,
-      true,
-    );
+    const ws = resolveWorkspace(config, undefined, true);
     return { record, workspaceDir: ws.workspaceDir, tempDir: ws.tempDir };
   }
-  if (!opts.fromWebChat) {
-    const record = await resolveWorkspaceRecord(config, undefined);
-    const ws = resolveWorkspace(config, opts.headerWs, false);
-    return { record, workspaceDir: ws.workspaceDir };
-  }
-  const record = await resolveWorkspaceRecord(config, opts.workspaceId);
+  if (headerDir) return { record, workspaceDir: headerDir };
   if (record.isDefault || !record.dirName) {
     return { record, workspaceDir: path.resolve(config.workspace) };
   }
   return { record, workspaceDir: ensureUserWorkspaceDir(config, record) };
 }
 
+/** A non-empty `templateId` seeds the new workspace's AGENTS.md from that template. */
 export async function createWorkspace(
   config: BridgeConfig,
   name: unknown,
+  templateId?: unknown,
 ): Promise<WorkspaceRecord> {
   const cleaned = normalizeWorkspaceName(name);
   if (!cleaned) throw new Error("Workspace name must be 1–64 characters");
+  const template =
+    typeof templateId === "string" && templateId
+      ? await getWorkspaceTemplate(config, templateId)
+      : null;
   return registryMutex.run(() => {
     const records = readRegistrySync(config);
     const id = `ws_${crypto.randomBytes(8).toString("hex")}`;
@@ -277,7 +362,15 @@ export async function createWorkspace(
       isDefault: false,
       createdAt: Date.now(),
     };
-    ensureUserWorkspaceDir(config, record);
+    const dir = ensureUserWorkspaceDir(config, record);
+    if (template) {
+      try {
+        fs.writeFileSync(path.join(dir, AGENTS_MD_NAME), template.content, "utf8");
+      } catch (error) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        throw error;
+      }
+    }
     records.push(record);
     writeRegistrySync(workspacesRegistryPath(config), records);
     return record;
@@ -322,11 +415,79 @@ export async function deleteWorkspace(
         fs.rmSync(real, { recursive: true, force: true });
       }
     }
+    const filePath = workspacesRegistryPath(config);
     writeRegistrySync(
-      workspacesRegistryPath(config),
+      filePath,
       records.filter((row) => row.id !== id),
+      readStoredApiWorkspaceId(filePath) === id ? null : undefined,
     );
   });
+}
+
+export const AGENTS_MD_NAME = "AGENTS.md";
+export const AGENTS_MD_MAX_BYTES = 1024 * 1024;
+
+/** Directory the agent runs in for web chat; the Cursor CLI reads `AGENTS.md` from here. */
+async function workspaceAgentDir(config: BridgeConfig, id: string): Promise<{ dir: string; isDefault: boolean }> {
+  const record = await getWorkspace(config, id);
+  if (!record) throw new Error("Workspace not found");
+  if (record.isDefault || !record.dirName) {
+    return { dir: path.resolve(config.workspace), isDefault: true };
+  }
+  return { dir: ensureUserWorkspaceDir(config, record), isDefault: false };
+}
+
+/** Agents can create files in a user workspace, so a symlinked AGENTS.md there is refused. */
+function agentsMdPath(dir: string, isDefault: boolean): string {
+  const file = path.join(dir, AGENTS_MD_NAME);
+  if (!isDefault) {
+    try {
+      if (fs.lstatSync(file).isSymbolicLink()) throw new Error("AGENTS.md must not be a symlink");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return file;
+}
+
+export async function readWorkspaceAgentsMd(
+  config: BridgeConfig,
+  id: string,
+): Promise<{ path: string; content: string; exists: boolean }> {
+  const { dir, isDefault } = await workspaceAgentDir(config, id);
+  const file = agentsMdPath(dir, isDefault);
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new Error("AGENTS.md is not a regular file");
+    if (stat.size > AGENTS_MD_MAX_BYTES) throw new Error("AGENTS.md is too large to edit (limit 1 MB)");
+    return { path: file, content: fs.readFileSync(file, "utf8"), exists: true };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { path: file, content: "", exists: false };
+    throw error;
+  }
+}
+
+export async function writeWorkspaceAgentsMd(
+  config: BridgeConfig,
+  id: string,
+  content: unknown,
+): Promise<{ path: string; bytes: number }> {
+  if (typeof content !== "string") throw new Error("content must be a string");
+  const bytes = Buffer.byteLength(content, "utf8");
+  if (bytes > AGENTS_MD_MAX_BYTES) throw new Error("AGENTS.md is too large (limit 1 MB)");
+  const { dir, isDefault } = await workspaceAgentDir(config, id);
+  const file = agentsMdPath(dir, isDefault);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    // Keep the mode of an existing file; rename would otherwise reset it.
+    let mode: number | undefined;
+    try { mode = fs.statSync(file).mode & 0o777; } catch { /* new file */ }
+    fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return { path: file, bytes };
 }
 
 export function workspaceApiMatches(req: http.IncomingMessage): boolean {
@@ -335,6 +496,7 @@ export function workspaceApiMatches(req: http.IncomingMessage): boolean {
   return (
     req.method === "GET" ||
     req.method === "POST" ||
+    req.method === "PUT" ||
     req.method === "PATCH" ||
     req.method === "DELETE"
   );
@@ -348,6 +510,49 @@ function workspaceIdFromPath(pathname: string): string | null {
   return decodeURIComponent(rest);
 }
 
+const AGENTS_MD_ROUTE = /^\/api\/workspaces\/([^/]+)\/agents-md$/;
+
+async function handleAgentsMdApi(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  config: BridgeConfig,
+  id: string,
+): Promise<void> {
+  const fail = (error: unknown) => {
+    const message = error instanceof Error ? error.message : "Invalid request";
+    const status = message === "Workspace not found" ? 404 : 400;
+    json(res, status, { error: { message, code: status === 404 ? "not_found" : "invalid_request" } });
+  };
+  if (req.method === "GET") {
+    try {
+      json(res, 200, await readWorkspaceAgentsMd(config, id));
+    } catch (error) {
+      fail(error);
+    }
+    return;
+  }
+  if (req.method === "PUT") {
+    let body: { content?: unknown };
+    try {
+      body = JSON.parse(await readBodyLimited(req, AGENTS_MD_MAX_BYTES * 2)) as { content?: unknown };
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        json(res, 413, { error: { message: "AGENTS.md is too large (limit 1 MB)", code: "payload_too_large" } });
+        return;
+      }
+      json(res, 400, { error: { message: "Invalid JSON", code: "invalid_json" } });
+      return;
+    }
+    try {
+      json(res, 200, { ok: true, ...(await writeWorkspaceAgentsMd(config, id, body.content)) });
+    } catch (error) {
+      fail(error);
+    }
+    return;
+  }
+  json(res, 404, { error: { message: "Not found", code: "not_found" } });
+}
+
 export async function handleWorkspaceApi(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -357,20 +562,39 @@ export async function handleWorkspaceApi(
 
   if (req.method === "GET" && pathname === "/api/workspaces") {
     const workspaces = await listWorkspaces(config);
-    json(res, 200, { workspaces });
+    json(res, 200, { workspaces, apiWorkspaceId: await getApiWorkspaceId(config) });
     return;
   }
 
-  if (req.method === "POST" && pathname === "/api/workspaces") {
-    let body: { name?: unknown };
+  if (req.method === "PUT" && pathname === "/api/workspaces/api-workspace") {
+    let body: { id?: unknown };
     try {
-      body = JSON.parse(await readBody(req)) as { name?: unknown };
+      body = JSON.parse(await readBody(req)) as { id?: unknown };
     } catch {
       json(res, 400, { error: { message: "Invalid JSON", code: "invalid_json" } });
       return;
     }
     try {
-      const workspace = await createWorkspace(config, body.name);
+      const workspace = await setApiWorkspace(config, body.id);
+      json(res, 200, { ok: true, apiWorkspaceId: workspace.id, workspace });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Invalid workspace";
+      const status = message === "Workspace not found" ? 404 : 400;
+      json(res, status, { error: { message, code: status === 404 ? "not_found" : "invalid_request" } });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && pathname === "/api/workspaces") {
+    let body: { name?: unknown; templateId?: unknown };
+    try {
+      body = JSON.parse(await readBody(req)) as { name?: unknown; templateId?: unknown };
+    } catch {
+      json(res, 400, { error: { message: "Invalid JSON", code: "invalid_json" } });
+      return;
+    }
+    try {
+      const workspace = await createWorkspace(config, body.name, body.templateId);
       json(res, 200, { workspace });
       return;
     } catch (error) {
@@ -378,6 +602,19 @@ export async function handleWorkspaceApi(
       json(res, 400, { error: { message, code: "invalid_request" } });
       return;
     }
+  }
+
+  const agentsMd = AGENTS_MD_ROUTE.exec(pathname);
+  if (agentsMd) {
+    let wsId: string;
+    try {
+      wsId = decodeURIComponent(agentsMd[1]!);
+    } catch {
+      json(res, 404, { error: { message: "Workspace not found", code: "not_found" } });
+      return;
+    }
+    await handleAgentsMdApi(req, res, config, wsId);
+    return;
   }
 
   const id = workspaceIdFromPath(pathname);
@@ -407,6 +644,11 @@ export async function handleWorkspaceApi(
 
   if (req.method === "DELETE") {
     try {
+      if (id !== DEFAULT_WORKSPACE_ID && (await getWorkspace(config, id))) {
+        for (const gen of listActiveGenerations()) {
+          if (gen.workspaceId === id) abortWebGeneration(gen.threadId);
+        }
+      }
       await deleteWorkspace(config, id);
       json(res, 200, { ok: true });
     } catch (error) {

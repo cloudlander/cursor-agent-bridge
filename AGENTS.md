@@ -120,6 +120,8 @@ Optional: `scripts/start-local.sh`, `scripts/env.local.sh`, `.env.example` (neve
 | Anthropic handler | `src/lib/handlers/anthropic-messages.ts` | |
 | `/v1` auth (incl. CDSW) | `src/lib/bridge-api-auth.ts` | Dashboard/chat/plugins exempt |
 | Workspace sandbox | `src/lib/workspace.ts` | Chat-only temp dir vs real cwd |
+| Workspace registry, AGENTS.md editor & API workspace | `src/lib/workspaces.ts`, `public/chat-app.js` (`editWorkspace`) | `GET`/`PUT /api/workspaces/:id/agents-md` (unauthenticated, 1 MB cap, symlink refused in user workspaces); sidebar 📝 button beside Rename opens a highlight.js markdown modal that also has a "Use this workspace for API requests" checkbox. `GET /api/workspaces` returns `apiWorkspaceId`; `PUT /api/workspaces/api-workspace` `{ "id" }` sets it (stored in `workspaces.json`, default `default`). `/v1/*` handlers call `resolveAgentWorkspace` and run the agent in that workspace; `X-Cursor-Workspace` still overrides it and may be an absolute path (under `CURSOR_BRIDGE_WORKSPACE`) or a workspace name/id; invalid values get `400 invalid_workspace` |
+| Workspace templates | `src/lib/workspace-templates.ts`, `public/chat-app.js` (`openWorkspaceTemplates`, `promptNewWorkspace`) | `/api/workspace-templates[/:id]` (unauthenticated, `workspace-templates.json`, 1 MB cap); sidebar 📋 button opens the manager (Edit = paste or upload AGENTS.md). `POST /api/workspaces` takes optional `templateId` and writes that AGENTS.md into the new workspace |
 | Bridge preamble | `src/lib/bridge-context-preamble.ts` | |
 | Plugin marketplace & deploy | `src/lib/plugins/*` | |
 | Admin UI & web chat | `src/lib/admin-dashboard.ts`, `chat-api.ts`, `public/` | Mobile layout: `public/chat*.css/js` |

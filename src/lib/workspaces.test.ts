@@ -7,11 +7,15 @@ import type { BridgeConfig } from "./config.js";
 import {
   createWorkspace,
   deleteWorkspace,
+  getApiWorkspaceId,
   listWorkspaces,
   normalizeWorkspaceName,
+  readWorkspaceAgentsMd,
   renameWorkspace,
   resolveAgentWorkspace,
+  setApiWorkspace,
   userWorkspacesRoot,
+  writeWorkspaceAgentsMd,
 } from "./workspaces.js";
 
 const tmpDirs: string[] = [];
@@ -130,5 +134,110 @@ describe("workspace registry", () => {
         fromWebChat: false,
       }),
     ).rejects.toThrow(/configured workspace base/);
+  });
+});
+
+describe("API workspace", () => {
+  it("defaults to Default, runs API requests in the selected workspace and survives registry writes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    expect(await getApiWorkspaceId(config)).toBe("default");
+    const apiDefault = await resolveAgentWorkspace(config, { chatOnly: false, fromWebChat: false });
+    expect(apiDefault.workspaceDir).toBe(path.resolve(dir));
+
+    const lab = await createWorkspace(config, "Lab");
+    await setApiWorkspace(config, lab.id);
+    await renameWorkspace(config, lab.id, "Lab2");
+    expect(await getApiWorkspaceId(config)).toBe(lab.id);
+
+    const viaApi = await resolveAgentWorkspace(config, { chatOnly: false, fromWebChat: false });
+    expect(viaApi.record.id).toBe(lab.id);
+    expect(viaApi.workspaceDir).toBe(fs.realpathSync(path.join(userWorkspacesRoot(config), lab.id)));
+
+    // Web chat still follows its own workspaceId; X-Cursor-Workspace still wins for API requests.
+    const web = await resolveAgentWorkspace(config, { workspaceId: "default", chatOnly: false, fromWebChat: true });
+    expect(web.workspaceDir).toBe(path.resolve(dir));
+    const sub = path.join(dir, "sub");
+    fs.mkdirSync(sub);
+    const header = await resolveAgentWorkspace(config, { headerWs: sub, chatOnly: false, fromWebChat: false });
+    expect(header.workspaceDir).toBe(fs.realpathSync(sub));
+
+    await expect(setApiWorkspace(config, "ws_0123456789abcdef")).rejects.toThrow("Workspace not found");
+    await setApiWorkspace(config, "default");
+    expect(await getApiWorkspaceId(config)).toBe("default");
+  });
+
+  it("accepts X-Cursor-Workspace as an absolute path, workspace name or id and rejects anything else", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    const lab = await createWorkspace(config, "Lab");
+    const labDir = fs.realpathSync(path.join(userWorkspacesRoot(config), lab.id));
+    const resolve = (headerWs: string, chatOnly = false) =>
+      resolveAgentWorkspace(config, { headerWs, chatOnly, fromWebChat: false });
+
+    const byName = await resolve(" lab ");
+    expect(byName.workspaceDir).toBe(labDir);
+    expect(byName.record.id).toBe(lab.id);
+    expect((await resolve(lab.id)).workspaceDir).toBe(labDir);
+    expect((await resolve("Default")).workspaceDir).toBe(path.resolve(dir));
+    expect((await resolve("default")).record.isDefault).toBe(true);
+
+    await expect(resolve("nope")).rejects.toThrow(/neither an absolute path nor the name/);
+    await expect(resolve("./relative")).rejects.toThrow(/neither an absolute path nor the name/);
+    await expect(resolve(path.join(dir, "missing"))).rejects.toThrow(/existing directory/);
+    await expect(resolve("nope", true)).rejects.toThrow(/neither an absolute path nor the name/);
+    await expect(resolve(path.join(dir, "missing"), true)).rejects.toThrow(/existing directory/);
+
+    await createWorkspace(config, "LAB");
+    await expect(resolve("lab")).rejects.toThrow(/more than one workspace/);
+    expect((await resolve(lab.id)).record.id).toBe(lab.id);
+  });
+
+  it("falls back to Default when the API workspace is deleted", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    const lab = await createWorkspace(config, "Lab");
+    await setApiWorkspace(config, lab.id);
+    await deleteWorkspace(config, lab.id);
+    expect(await getApiWorkspaceId(config)).toBe("default");
+    const resolved = await resolveAgentWorkspace(config, { chatOnly: false, fromWebChat: false });
+    expect(resolved.workspaceDir).toBe(path.resolve(dir));
+  });
+});
+
+describe("workspace AGENTS.md", () => {
+  it("reads, creates and updates AGENTS.md in the default and user workspaces", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+
+    const missing = await readWorkspaceAgentsMd(config, "default");
+    expect(missing).toMatchObject({ content: "", exists: false });
+    await writeWorkspaceAgentsMd(config, "default", "# Root\n");
+    expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf8")).toBe("# Root\n");
+
+    const created = await createWorkspace(config, "Docs");
+    await writeWorkspaceAgentsMd(config, created.id, "# Docs\n");
+    expect(await readWorkspaceAgentsMd(config, created.id)).toMatchObject({ content: "# Docs\n", exists: true });
+    expect(fs.existsSync(path.join(userWorkspacesRoot(config), created.id, "AGENTS.md"))).toBe(true);
+  });
+
+  it("rejects unknown workspaces, non-string content and symlinked files", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    await expect(readWorkspaceAgentsMd(config, "ws_0123456789abcdef")).rejects.toThrow("Workspace not found");
+    await expect(writeWorkspaceAgentsMd(config, "default", 42)).rejects.toThrow(/string/);
+
+    const created = await createWorkspace(config, "Linked");
+    const target = path.join(dir, "secret.txt");
+    fs.writeFileSync(target, "secret");
+    fs.symlinkSync(target, path.join(userWorkspacesRoot(config), created.id, "AGENTS.md"));
+    await expect(readWorkspaceAgentsMd(config, created.id)).rejects.toThrow(/symlink/);
+    await expect(writeWorkspaceAgentsMd(config, created.id, "x")).rejects.toThrow(/symlink/);
+    expect(fs.readFileSync(target, "utf8")).toBe("secret");
   });
 });

@@ -116,6 +116,8 @@
     /** Sidebar entries: web + api + cli + acp (from server catalog). */
     sessionCatalog: [],
     workspaces: [],
+    /** Workspace that /v1 API requests run in. */
+    apiWorkspaceId: 'default',
     currentWorkspaceId: 'default',
     loadedWorkspaces: new Set(),
     /** Workspace ids whose session list is still being fetched. */
@@ -132,6 +134,8 @@
     /** threadId -> AbortController */
     streams: new Map(),
     searchQuery: '',
+    activeOnly: false,
+    sourceFilter: '',
     stickToBottom: true,
     paintScheduled: false,
     editingIdx: null,
@@ -153,6 +157,7 @@
     renameCount: 0,
     networkDown: false,
     networkFailStreak: 0,
+    recoveryAttempts: new Map(),
     statusPollTimer: null,
     /** threadId -> { updatedAt, messageCount } last seen from server/local. */
     sessionSnapshots: new Map(),
@@ -1068,7 +1073,7 @@
   }
 
   function isWorkspaceCollapsed(id) {
-    if (state.searchQuery.trim()) return false;
+    if (state.searchQuery.trim() || state.activeOnly || state.sourceFilter) return false;
     if (state.folds.workspaces[id]) return true;
     if (state.folds.expanded[id]) return false;
     return id !== state.currentWorkspaceId;
@@ -1090,7 +1095,7 @@
   }
 
   function isGroupCollapsed(workspaceId, label) {
-    if (state.searchQuery.trim()) return false;
+    if (state.searchQuery.trim() || state.activeOnly || state.sourceFilter) return false;
     return !!state.folds.groups[groupKey(workspaceId, label)];
   }
 
@@ -1198,6 +1203,7 @@
       state.workspaces = Array.isArray(wsData.workspaces) && wsData.workspaces.length
         ? wsData.workspaces
         : [{ id: 'default', name: 'Default', dirName: null, isDefault: true }];
+      state.apiWorkspaceId = typeof wsData.apiWorkspaceId === 'string' ? wsData.apiWorkspaceId : 'default';
       let current = localStorage.getItem(CURRENT_WS_KEY) || 'default';
       if (!state.workspaces.some(w => w.id === current)) current = 'default';
       state.currentWorkspaceId = current;
@@ -1484,11 +1490,70 @@
     }
   }
 
+  /** Drop every client-side trace of a workspace that no longer exists on the server. */
+  function forgetWorkspaceLocally(id) {
+    for (const t of state.threads) {
+      if (t.workspaceId === id) state.streams.get(t.id)?.abort();
+    }
+    state.workspaces = state.workspaces.filter(w => w.id !== id);
+    state.threads = state.threads.filter(t => t.workspaceId !== id);
+    state.sessionCatalog = state.sessionCatalog.filter(s => s.workspaceId !== id);
+    state.loadedWorkspaces.delete(id);
+    delete state.activeByWorkspace[id];
+    delete state.folds.workspaces[id];
+    delete state.folds.expanded[id];
+    saveFolds();
+  }
+
+  /**
+   * Pick up workspaces created, renamed or deleted by other clients.
+   * Returns true when the sidebar list changed.
+   */
+  async function refreshWorkspaceList() {
+    const idsBefore = new Set(state.workspaces.map(w => w.id));
+    const r = await apiFetch('/api/workspaces');
+    if (!r.ok) throw new Error(String(r.status));
+    const data = await r.json();
+    const incoming = Array.isArray(data.workspaces) ? data.workspaces : [];
+    let changed = false;
+    const known = new Map(state.workspaces.map(w => [w.id, w]));
+    // Only forget workspaces we already knew before the request, so one created locally mid-flight survives.
+    const incomingIds = new Set(incoming.map(w => w.id));
+    let removedCurrent = false;
+    for (const id of idsBefore) {
+      if (incomingIds.has(id) || id === 'default') continue;
+      if (id === state.currentWorkspaceId) removedCurrent = true;
+      forgetWorkspaceLocally(id);
+      known.delete(id);
+      changed = true;
+    }
+    for (const ws of incoming) {
+      const cur = known.get(ws.id);
+      if (!cur) {
+        state.workspaces.push(ws);
+        changed = true;
+      } else if (cur.name !== ws.name) {
+        cur.name = ws.name;
+        changed = true;
+      }
+    }
+    if (typeof data.apiWorkspaceId === 'string' && data.apiWorkspaceId !== state.apiWorkspaceId) {
+      state.apiWorkspaceId = data.apiWorkspaceId;
+      changed = true;
+    }
+    if (removedCurrent) {
+      toast('Workspace was deleted elsewhere');
+      await activateWorkspace('default');
+    }
+    return changed;
+  }
+
   async function pollSessionUpdates() {
     if (state.sessionSyncBusy || document.hidden || state.renameCount) return;
     state.sessionSyncBusy = true;
     let ok = false;
     try {
+      const workspacesChanged = await refreshWorkspaceList();
       const prevCatalog = state.sessionCatalog;
       const activeGens = await fetchActiveGenerations();
       for (const gen of activeGens) noteGenerationWorkspace(gen);
@@ -1516,7 +1581,7 @@
 
       // A rename may have opened while this request was in flight; skip re-rendering so its input survives.
       if (!state.renameCount) {
-        if (catalogChanged || threadsChanged) renderThreadList();
+        if (workspacesChanged || catalogChanged || threadsChanged) renderThreadList();
         if (currentData) await syncActiveSession(currentData, currentData.compact === true);
       }
       await reconnectActiveGenerations(activeGens);
@@ -1682,6 +1747,37 @@
     );
   }
 
+  function workspaceMatchesSearch(ws, q) {
+    if (!q) return false;
+    const needle = q.toLowerCase();
+    return [ws.name, ws.id].some(
+      value => typeof value === 'string' && value.toLowerCase().includes(needle),
+    );
+  }
+
+  /** Plain string, or string parts with the query wrapped in <mark>. */
+  function highlightedText(text, q) {
+    const hay = String(text ?? '');
+    const needle = q.trim();
+    if (!needle) return [hay];
+    const lowerNeedle = needle.toLowerCase();
+    if (lowerNeedle.length !== needle.length) return [hay];
+    const lowerHay = hay.toLowerCase();
+    const parts = [];
+    let from = 0;
+    while (from < hay.length) {
+      const idx = lowerHay.indexOf(lowerNeedle, from);
+      if (idx < 0) break;
+      const end = idx + needle.length;
+      if (hay.slice(idx, end).toLowerCase() !== lowerNeedle) break;
+      if (idx > from) parts.push(hay.slice(from, idx));
+      parts.push(el('mark', { class: 'chat-search-hit' }, hay.slice(idx, end)));
+      from = end;
+    }
+    if (from < hay.length) parts.push(hay.slice(from));
+    return parts.length ? parts : [hay];
+  }
+
   function selectThread(id) {
     const entry = catalogEntry(id);
     const thread = state.threads.find(t => t.id === id);
@@ -1735,47 +1831,100 @@
     if (!t) return;
     if (t.messages.length && !confirm(`Delete "${threadTitle(t)}"?`)) return;
     const workspaceId = t.workspaceId || state.currentWorkspaceId;
-    state.streams.get(id)?.abort();
-    state.threads = state.threads.filter(x => x.id !== id);
-    state.sessionCatalog = state.sessionCatalog.filter(x => x.id !== id);
-    if (state.activeId === id) {
-      state.activeId = state.sessionCatalog.find(s => s.workspaceId === workspaceId)?.id ?? null;
-      state.activeByWorkspace[workspaceId] = state.activeId;
-      if (!state.activeId) ensureActiveThread();
-    }
+    const streaming = state.streams.has(id);
+    const steps = [
+      ...(streaming ? ['Stopping the running generation'] : []),
+      'Deleting the chat and its files on the server',
+      'Updating the chat list',
+    ];
+    const progress = showOperationProgress({
+      title: 'Deleting chat…',
+      hint: `"${threadTitle(t)}" is being removed. This cannot be undone.`,
+      steps,
+    });
+    let stepIdx = 0;
     try {
-      const qs = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
-      await apiFetch(`/api/chat/threads/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
-    } catch {
-      toast('Failed to delete on server');
+      await withSessionSyncPaused(async () => {
+        if (streaming) {
+          progress.step(stepIdx++);
+          state.streams.get(id)?.abort();
+        }
+        progress.step(stepIdx++);
+        const qs = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
+        const r = await apiFetch(`/api/chat/threads/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
+        // 404: the chat never reached the server, so only local state needs clearing.
+        if (!r.ok && r.status !== 404) throw new Error('Failed to delete on server');
+
+        progress.step(stepIdx++);
+        state.threads = state.threads.filter(x => x.id !== id);
+        state.sessionCatalog = state.sessionCatalog.filter(x => x.id !== id);
+        state.sessionSnapshots.delete(id);
+        state.dirtyThreadIds.delete(id);
+        if (state.activeId === id) {
+          state.activeId = state.sessionCatalog.find(s => s.workspaceId === workspaceId)?.id ?? null;
+          state.activeByWorkspace[workspaceId] = state.activeId;
+          if (!state.activeId) ensureActiveThread();
+        }
+        markActiveIdDirty();
+        renderAll();
+      });
+    } catch (e) {
+      toast(e.message || 'Failed to delete on server');
+    } finally {
+      progress.close();
     }
-    markActiveIdDirty();
-    renderAll();
   }
 
-  async function clearAllThreads() {
-    const workspaceId = state.currentWorkspaceId || 'default';
-    const webWithMessages = state.threads.filter(t =>
-      t.workspaceId === workspaceId && !t.readOnly && t.messages.length,
-    );
-    if (!webWithMessages.length) return;
-    if (!confirm('Delete all chats in this workspace? Other workspaces stay.')) return;
-    for (const t of webWithMessages) state.streams.get(t.id)?.abort();
-    for (const t of webWithMessages) {
-      try {
-        await apiFetch(
-          `/api/chat/threads/${encodeURIComponent(t.id)}?workspaceId=${encodeURIComponent(workspaceId)}`,
-          { method: 'DELETE' },
-        );
-      } catch { /* ignore */ }
+  function syncActiveFilterButton() {
+    const btn = $('chat-active-filter');
+    if (!btn) return;
+    const on = state.activeOnly;
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    const count = state.streams.size;
+    let label = btn.querySelector('.chat-foot-btn-label');
+    if (!label) {
+      btn.textContent = '';
+      label = el('span', { class: 'chat-foot-btn-label' });
+      btn.appendChild(label);
     }
-    state.threads = state.threads.filter(t => t.workspaceId !== workspaceId || t.readOnly);
-    state.sessionCatalog = state.sessionCatalog.filter(s => s.workspaceId !== workspaceId || s.readOnly);
-    state.activeId = state.sessionCatalog.find(s => s.workspaceId === workspaceId)?.id ?? null;
-    state.activeByWorkspace[workspaceId] = state.activeId;
-    if (!state.activeId) ensureActiveThread();
-    markActiveIdDirty();
-    renderAll();
+    label.textContent = on ? 'All' : 'Active';
+    let dot = btn.querySelector('.chat-thread-busy');
+    if (count > 0 && !dot) {
+      dot = el('span', { class: 'chat-thread-busy chat-foot-btn-dot' });
+      btn.insertBefore(dot, label);
+    } else if (count === 0 && dot) {
+      dot.remove();
+    }
+    if (dot) dot.title = `${count} active session${count === 1 ? '' : 's'}`;
+    btn.classList.toggle('has-active', count > 0);
+    btn.title = on
+      ? 'Show all sessions'
+      : count > 0
+        ? `Show only active (generating) sessions, expanded (${count} running)`
+        : 'Show only active (generating) sessions, expanded';
+  }
+
+  function toggleActiveFilter() {
+    state.activeOnly = !state.activeOnly;
+    syncActiveFilterButton();
+    renderThreadList();
+  }
+
+  function syncSourceFilterButton() {
+    const btn = $('chat-source-filter');
+    if (!btn) return;
+    const f = state.sourceFilter;
+    btn.textContent = f ? SOURCE_LABELS[f] : 'Web/API';
+    btn.setAttribute('aria-pressed', f ? 'true' : 'false');
+    btn.title = f
+      ? `Showing only ${SOURCE_LABELS[f]} sessions (click to switch)`
+      : 'Filter sessions by source: Web or API (click to cycle)';
+  }
+
+  function toggleSourceFilter() {
+    state.sourceFilter = state.sourceFilter === '' ? 'web' : state.sourceFilter === 'web' ? 'api' : '';
+    syncSourceFilterButton();
+    renderThreadList();
   }
 
   function togglePin(id) {
@@ -1851,6 +2000,8 @@
   }
 
   function renderThreadList() {
+    syncActiveFilterButton();
+    syncSourceFilterButton();
     const list = $('chat-thread-list');
     if (!list) return;
     const q = state.searchQuery.trim();
@@ -1860,10 +2011,13 @@
 
     for (const ws of state.workspaces) {
       const loaded = state.loadedWorkspaces.has(ws.id);
+      const workspaceHit = workspaceMatchesSearch(ws, q);
       const sessions = sessionsForWorkspace(ws.id)
-        .filter(s => (s.messageCount > 0 || s.id === state.activeId) && threadMatchesSearch(s, q))
+        .filter(s => (s.messageCount > 0 || s.id === state.activeId) && (workspaceHit || threadMatchesSearch(s, q)))
+        .filter(s => !state.activeOnly || state.streams.has(s.id))
+        .filter(s => !state.sourceFilter || (s.source || 'web') === state.sourceFilter)
         .sort((a, b) => activityAt(b) - activityAt(a));
-      if (q && loaded && !sessions.length) continue;
+      if (loaded && !sessions.length && (state.activeOnly || state.sourceFilter || (q && !workspaceHit))) continue;
       anyMatch = true;
       const collapsed = isWorkspaceCollapsed(ws.id);
       const count = loaded ? sessions.length : null;
@@ -1874,7 +2028,7 @@
         class: 'chat-workspace-name',
         title: workspaceTitle,
         onclick: e => { e.stopPropagation(); void activateWorkspace(ws.id); },
-      }, ws.name);
+      }, ...highlightedText(ws.name, q));
       const actions = el('span', { class: 'chat-thread-actions' },
         el('button', {
           type: 'button',
@@ -1882,6 +2036,13 @@
           title: 'Rename workspace',
           onclick: e => { e.stopPropagation(); startWorkspaceRename(ws, nameBtn); },
         }, '✎'),
+        el('button', {
+          type: 'button',
+          class: 'chat-thread-btn',
+          title: 'Edit workspace (AGENTS.md, API target)',
+          'aria-label': 'Edit workspace',
+          onclick: e => { e.stopPropagation(); void editWorkspace(ws); },
+        }, '📝'),
         ws.isDefault ? null : el('button', {
           type: 'button',
           class: 'chat-thread-btn danger',
@@ -1890,7 +2051,7 @@
         }, '×'),
       );
       const row = el('div', {
-        class: `chat-workspace-row${ws.id === state.currentWorkspaceId ? ' current' : ''}${busy && collapsed ? ' generating' : ''}`,
+        class: `chat-workspace-row${ws.id === state.currentWorkspaceId ? ' current' : ''}${busy && collapsed ? ' generating' : ''}${workspaceHit ? ' search-hit' : ''}`,
         'data-workspace-id': ws.id,
         'data-collapsed': collapsed ? '1' : '0',
         title: workspaceTitle,
@@ -1909,6 +2070,9 @@
           onclick: e => { e.stopPropagation(); void expandWorkspace(ws.id); },
         }) : null,
         nameBtn,
+        ws.id === state.apiWorkspaceId
+          ? el('span', { class: 'chat-workspace-api-badge', title: 'API requests run in this workspace' }, 'API')
+          : null,
         count == null ? null : el('span', { class: 'chat-fold-count' }, String(count)),
         actions,
       );
@@ -1920,7 +2084,7 @@
           body.push(workspaceLoadingItem());
         } else if (!sessions.length) {
           body.push(el('li', { class: 'chat-thread-empty muted-text' },
-            !loaded ? 'Could not load chats' : (q ? 'No matching chats' : 'No chats yet')));
+            !loaded ? 'Could not load chats' : (state.activeOnly ? 'No active sessions' : (q && !workspaceHit) || state.sourceFilter ? 'No matching chats' : 'No chats yet')));
         } else {
           const groups = new Map();
           for (const s of sessions) {
@@ -1976,11 +2140,12 @@
     }
 
     if (!nodes.length) {
-      list.replaceChildren(el('li', { class: 'chat-thread-empty muted-text' }, q ? 'No matching chats' : 'No chats yet'));
+      list.replaceChildren(el('li', { class: 'chat-thread-empty muted-text' },
+        state.activeOnly ? 'No active sessions' : q ? 'No matching chats or workspaces' : state.sourceFilter ? 'No matching chats' : 'No chats yet'));
       return;
     }
     if (q && !anyMatch) {
-      list.replaceChildren(el('li', { class: 'chat-thread-empty muted-text' }, 'No matching chats'));
+      list.replaceChildren(el('li', { class: 'chat-thread-empty muted-text' }, 'No matching chats or workspaces'));
       return;
     }
     list.replaceChildren(...nodes);
@@ -2080,43 +2245,552 @@
     input.select();
   }
 
+  /**
+   * Modal editor for a workspace: its AGENTS.md (a transparent textarea over a highlight.js-rendered <pre>)
+   * and whether /v1 API requests run the agent in it.
+   */
+  async function editWorkspace(ws) {
+    const url = `/api/workspaces/${encodeURIComponent(ws.id)}/agents-md`;
+    let original = '';
+    let backdrop;
+    let saving = false;
+    const apiOriginal = state.apiWorkspaceId === ws.id;
+
+    const pre = el('pre', { class: 'chat-md-editor-hl hljs', 'aria-hidden': 'true' });
+    const code = el('code', { class: 'language-markdown' });
+    pre.appendChild(code);
+    const area = el('textarea', {
+      class: 'chat-md-editor-input',
+      spellcheck: 'false',
+      wrap: 'off',
+      autocomplete: 'off',
+      'aria-label': 'AGENTS.md content',
+      disabled: true,
+      placeholder: 'Loading…',
+    });
+    const pathNote = el('span', { class: 'chat-md-editor-path mono muted-text' }, '');
+    const status = el('span', { class: 'chat-md-editor-status muted-text' }, '');
+    const saveBtn = el('button', { type: 'button', class: 'btn small primary', disabled: true }, 'Save');
+    const cancelBtn = el('button', { type: 'button', class: 'btn small' }, 'Cancel');
+    // The default workspace is the fallback, so it can only be left by picking another workspace.
+    const lockedOn = ws.isDefault && apiOriginal;
+    const apiCheck = el('input', { type: 'checkbox', class: 'chat-md-editor-api-check', disabled: lockedOn || undefined });
+    apiCheck.checked = apiOriginal;
+    const apiRow = el('label', { class: 'chat-md-editor-api' },
+      apiCheck,
+      el('span', {}, 'Use this workspace for API requests'),
+      el('span', { class: 'chat-md-editor-hint muted-text' },
+        lockedOn
+          ? 'Default is used until another workspace is selected'
+          : 'Applies to /v1/* calls without an X-Cursor-Workspace header'),
+    );
+
+    const render = () => {
+      // The trailing newline keeps the last (possibly empty) line the same height as in the textarea.
+      code.innerHTML = highlightCode(area.value, 'markdown') + '\n';
+    };
+    let frame = 0;
+    const scheduleRender = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => { frame = 0; render(); });
+    };
+    const syncScroll = () => {
+      pre.scrollTop = area.scrollTop;
+      pre.scrollLeft = area.scrollLeft;
+    };
+    const mdDirty = () => area.value !== original;
+    const apiDirty = () => apiCheck.checked !== apiOriginal;
+    const dirty = () => mdDirty() || apiDirty();
+    const updateStatus = () => { status.textContent = dirty() ? 'Unsaved changes' : ''; };
+
+    const close = () => {
+      document.removeEventListener('keydown', onKey, true);
+      if (frame) cancelAnimationFrame(frame);
+      backdrop.remove();
+    };
+    const requestClose = () => {
+      if (saving) return;
+      if (dirty() && !confirm('Discard unsaved changes to this workspace?')) return;
+      close();
+    };
+    const save = async () => {
+      if (saving || area.disabled) return;
+      if (!dirty()) { close(); return; }
+      saving = true;
+      saveBtn.disabled = true;
+      apiCheck.disabled = true;
+      area.readOnly = true;
+      status.textContent = 'Saving…';
+      const saved = [];
+      try {
+        if (mdDirty()) {
+          const r = await apiFetch(url, {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ content: area.value }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data?.error?.message || 'Save failed');
+          original = area.value;
+          saved.push('AGENTS.md saved');
+        }
+        if (apiDirty()) {
+          const r = await apiFetch('/api/workspaces/api-workspace', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: apiCheck.checked ? ws.id : 'default' }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data?.error?.message || 'Could not set API workspace');
+          state.apiWorkspaceId = data.apiWorkspaceId || 'default';
+          renderThreadList();
+          const apiName = state.workspaces.find(w => w.id === state.apiWorkspaceId)?.name || 'Default';
+          saved.push(`API requests now use "${apiName}"`);
+        }
+        saving = false;
+        close();
+        toast(saved.join(' · '));
+      } catch (e) {
+        saving = false;
+        area.readOnly = false;
+        saveBtn.disabled = false;
+        apiCheck.disabled = lockedOn;
+        updateStatus();
+        toast(e.message || 'Save failed');
+      }
+    };
+    const onKey = e => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        requestClose();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        e.stopPropagation();
+        void save();
+      }
+    };
+
+    area.addEventListener('input', () => { scheduleRender(); updateStatus(); });
+    area.addEventListener('scroll', syncScroll);
+    apiCheck.addEventListener('change', updateStatus);
+    saveBtn.addEventListener('click', () => void save());
+    cancelBtn.addEventListener('click', requestClose);
+
+    backdrop = el('div', {
+      class: 'chat-move-backdrop',
+      onmousedown: e => { if (e.target === backdrop) requestClose(); },
+    },
+      el('div', { class: 'chat-md-editor-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Edit workspace' },
+        el('div', { class: 'chat-md-editor-head' },
+          el('h2', { class: 'chat-move-title' }, `${ws.name} — AGENTS.md`),
+          pathNote,
+        ),
+        el('div', { class: 'chat-md-editor-box' }, pre, area),
+        apiRow,
+        el('div', { class: 'chat-md-editor-foot' },
+          status,
+          el('span', { class: 'chat-md-editor-hint muted-text' }, 'Ctrl/Cmd+S to save'),
+          cancelBtn,
+          saveBtn,
+        ),
+      ),
+    );
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(backdrop);
+
+    try {
+      const r = await apiFetch(url);
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data?.error?.message || 'Could not load AGENTS.md');
+      if (!backdrop.isConnected) return;
+      original = data.content || '';
+      area.value = original;
+      area.disabled = false;
+      area.placeholder = '# Instructions for the agent in this workspace';
+      saveBtn.disabled = false;
+      pathNote.textContent = data.path || '';
+      if (!data.exists) status.textContent = 'AGENTS.md does not exist yet — saving content will create it';
+      render();
+      area.focus();
+    } catch (e) {
+      toast(e.message || 'Could not load AGENTS.md');
+      if (backdrop.isConnected) close();
+    }
+  }
+
   async function deleteWorkspace(id) {
     const ws = state.workspaces.find(w => w.id === id);
     if (!ws || ws.isDefault) return;
     if (!confirm(`Delete workspace "${ws.name}" and its chats?`)) return;
+    const runningIds = state.threads
+      .filter(t => t.workspaceId === id && state.streams.has(t.id))
+      .map(t => t.id);
+    const wasCurrent = state.currentWorkspaceId === id;
+    const steps = [
+      ...(runningIds.length ? [`Stopping ${runningIds.length} running generation${runningIds.length === 1 ? '' : 's'}`] : []),
+      'Deleting chats, files and the workspace folder on the server',
+      'Updating the workspace list',
+      ...(wasCurrent ? ['Switching to the default workspace'] : []),
+    ];
+    const progress = showOperationProgress({
+      title: 'Deleting workspace…',
+      hint: `"${ws.name}" and all its chats are being removed. This cannot be undone.`,
+      steps,
+    });
+    let stepIdx = 0;
     try {
-      const r = await apiFetch(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      if (!r.ok) {
-        const data = await r.json().catch(() => ({}));
-        throw new Error(data?.error?.message || 'Delete failed');
+      await withSessionSyncPaused(async () => {
+        if (runningIds.length) {
+          progress.step(stepIdx++);
+          for (const tid of runningIds) state.streams.get(tid)?.abort();
+        }
+        progress.step(stepIdx++);
+        const r = await apiFetch(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (!r.ok) {
+          const data = await r.json().catch(() => ({}));
+          throw new Error(data?.error?.message || 'Delete failed');
+        }
+
+        progress.step(stepIdx++);
+        forgetWorkspaceLocally(id);
+        if (!wasCurrent) renderThreadList();
+      });
+      if (wasCurrent) {
+        progress.step(stepIdx++);
+        await activateWorkspace('default');
       }
     } catch (e) {
       toast(e.message || 'Delete failed');
-      return;
+    } finally {
+      progress.close();
     }
-    state.workspaces = state.workspaces.filter(w => w.id !== id);
-    state.threads = state.threads.filter(t => t.workspaceId !== id);
-    state.sessionCatalog = state.sessionCatalog.filter(s => s.workspaceId !== id);
-    state.loadedWorkspaces.delete(id);
-    delete state.activeByWorkspace[id];
-    delete state.folds.workspaces[id];
-    delete state.folds.expanded[id];
-    saveFolds();
-    if (state.currentWorkspaceId === id) {
-      await activateWorkspace('default');
-      return;
-    }
-    renderThreadList();
+  }
+
+  // ───────────────────────── workspace templates ─────────────────────────
+
+  async function fetchWorkspaceTemplates() {
+    const r = await apiFetch('/api/workspace-templates');
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data?.error?.message || 'Could not load templates');
+    return data.templates || [];
+  }
+
+  /** Stacked modals share one backdrop class; only the topmost may react to Escape. */
+  function isTopModal(node) {
+    const all = document.querySelectorAll('.chat-move-backdrop');
+    return all[all.length - 1] === node;
+  }
+
+  /** Modal asking for a workspace name and (when any exist) a template. Resolves to { name, templateId } or null.
+   *  `initialName` prefills the name (the session title when moving a chat into a new workspace). */
+  function promptNewWorkspace(templates, initialName = '') {
+    const prefill = String(initialName ?? '')
+      .replace(/[\u0000-\u001F\u007F\u0080-\u009F]/g, '')
+      .trim()
+      .slice(0, 64);
+    return new Promise(resolve => {
+      let backdrop;
+      const finish = value => {
+        document.removeEventListener('keydown', onKey, true);
+        backdrop.remove();
+        resolve(value);
+      };
+      const onKey = e => {
+        if (e.key !== 'Escape' || !isTopModal(backdrop)) return;
+        e.stopPropagation();
+        finish(null);
+      };
+      const input = el('input', {
+        type: 'text', class: 'chat-form-input', maxlength: '64', placeholder: 'Workspace name',
+        'aria-label': 'Workspace name', value: prefill,
+      });
+      const select = templates.length
+        ? el('select', { class: 'chat-form-input', 'aria-label': 'Workspace template' },
+          el('option', { value: '' }, 'No template (empty workspace)'),
+          ...templates.map(t => el('option', { value: t.id }, t.name)))
+        : null;
+      const submit = () => {
+        const name = input.value.trim();
+        if (!name) { input.focus(); return; }
+        finish({ name, templateId: select?.value || '' });
+      };
+      input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+      backdrop = el('div', {
+        class: 'chat-move-backdrop',
+        onmousedown: e => { if (e.target === backdrop) finish(null); },
+      },
+        el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'New workspace' },
+          el('h2', { class: 'chat-move-title' }, 'New workspace'),
+          el('label', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Name'), input),
+          select
+            ? el('label', { class: 'chat-form-field' },
+              el('span', { class: 'muted-text' }, 'Template'),
+              select,
+              el('span', { class: 'chat-md-editor-hint muted-text' }, "The template's AGENTS.md is copied into the new workspace"))
+            : el('span', { class: 'chat-md-editor-hint muted-text' },
+              'No workspace templates yet. Create some with the 📋 button in the sidebar.'),
+          el('div', { class: 'chat-move-foot chat-form-foot' },
+            el('button', { type: 'button', class: 'btn small', onclick: () => finish(null) }, 'Cancel'),
+            el('button', { type: 'button', class: 'btn small primary', onclick: submit }, 'Create'),
+          ),
+        ),
+      );
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(backdrop);
+      input.focus();
+      if (prefill) input.select();
+    });
+  }
+
+  /** Editor for one template (`summary` null creates a new one): name, AGENTS.md text, paste or upload. Resolves true when saved. */
+  function editWorkspaceTemplate(summary) {
+    return new Promise(resolve => {
+      let backdrop;
+      let original = '';
+      let originalName = summary?.name || '';
+      let saving = false;
+      let loaded = !summary;
+
+      const pre = el('pre', { class: 'chat-md-editor-hl hljs', 'aria-hidden': 'true' });
+      const code = el('code', { class: 'language-markdown' });
+      pre.appendChild(code);
+      const area = el('textarea', {
+        class: 'chat-md-editor-input', spellcheck: 'false', wrap: 'off', autocomplete: 'off',
+        'aria-label': 'Template AGENTS.md content',
+        placeholder: summary ? 'Loading…' : 'Paste AGENTS.md content here, or use Upload file',
+        disabled: !loaded || undefined,
+      });
+      const nameInput = el('input', {
+        type: 'text', class: 'chat-form-input', maxlength: '64', placeholder: 'Template name',
+        'aria-label': 'Template name', value: originalName,
+      });
+      const fileInput = el('input', { type: 'file', accept: '.md,.markdown,.txt,text/*', hidden: true });
+      const uploadBtn = el('button', { type: 'button', class: 'btn small', title: 'Load AGENTS.md from a local file' }, '⬆ Upload file');
+      const status = el('span', { class: 'chat-md-editor-status muted-text' }, '');
+      const saveBtn = el('button', { type: 'button', class: 'btn small primary', disabled: !loaded || undefined }, 'Save');
+      const cancelBtn = el('button', { type: 'button', class: 'btn small' }, 'Cancel');
+
+      const render = () => { code.innerHTML = highlightCode(area.value, 'markdown') + '\n'; };
+      let frame = 0;
+      const scheduleRender = () => {
+        if (frame) return;
+        frame = requestAnimationFrame(() => { frame = 0; render(); });
+      };
+      const dirty = () => area.value !== original || nameInput.value.trim() !== originalName;
+      const updateStatus = () => { status.textContent = dirty() ? 'Unsaved changes' : ''; };
+      const finish = saved => {
+        document.removeEventListener('keydown', onKey, true);
+        if (frame) cancelAnimationFrame(frame);
+        backdrop.remove();
+        resolve(saved);
+      };
+      const requestClose = () => {
+        if (saving) return;
+        if (dirty() && !confirm('Discard unsaved changes to this template?')) return;
+        finish(false);
+      };
+      const save = async () => {
+        if (saving || !loaded) return;
+        const name = nameInput.value.trim();
+        if (!name) { toast('Template name is required'); nameInput.focus(); return; }
+        saving = true;
+        saveBtn.disabled = true;
+        status.textContent = 'Saving…';
+        try {
+          const r = await apiFetch(
+            summary ? `/api/workspace-templates/${encodeURIComponent(summary.id)}` : '/api/workspace-templates',
+            {
+              method: summary ? 'PUT' : 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ name, content: area.value }),
+            },
+          );
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data?.error?.message || 'Save failed');
+          saving = false;
+          finish(true);
+          toast(`Template "${name}" saved`);
+        } catch (e) {
+          saving = false;
+          saveBtn.disabled = false;
+          updateStatus();
+          toast(e.message || 'Save failed');
+        }
+      };
+      const onKey = e => {
+        if (!isTopModal(backdrop)) return;
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          requestClose();
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          e.stopPropagation();
+          void save();
+        }
+      };
+
+      area.addEventListener('input', () => { scheduleRender(); updateStatus(); });
+      area.addEventListener('scroll', () => { pre.scrollTop = area.scrollTop; pre.scrollLeft = area.scrollLeft; });
+      nameInput.addEventListener('input', updateStatus);
+      uploadBtn.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        fileInput.value = '';
+        if (!file) return;
+        if (file.size > 1024 * 1024) { toast('File is too large (limit 1 MB)'); return; }
+        try {
+          area.value = await file.text();
+        } catch {
+          toast('Could not read the file');
+          return;
+        }
+        if (!nameInput.value.trim()) nameInput.value = file.name.replace(/\.[^.]*$/, '').slice(0, 64);
+        render();
+        updateStatus();
+        status.textContent = `Loaded ${file.name} — not saved yet`;
+      });
+      saveBtn.addEventListener('click', () => void save());
+      cancelBtn.addEventListener('click', requestClose);
+
+      backdrop = el('div', {
+        class: 'chat-move-backdrop',
+        onmousedown: e => { if (e.target === backdrop) requestClose(); },
+      },
+        el('div', { class: 'chat-md-editor-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Edit workspace template' },
+          el('div', { class: 'chat-md-editor-head' },
+            el('h2', { class: 'chat-move-title' }, summary ? 'Edit template' : 'New template'),
+            nameInput,
+            uploadBtn,
+            fileInput,
+          ),
+          el('div', { class: 'chat-md-editor-box' }, pre, area),
+          el('div', { class: 'chat-md-editor-foot' },
+            status,
+            el('span', { class: 'chat-md-editor-hint muted-text' }, 'Ctrl/Cmd+S to save'),
+            cancelBtn,
+            saveBtn,
+          ),
+        ),
+      );
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(backdrop);
+      render();
+      if (!summary) { nameInput.focus(); return; }
+
+      void (async () => {
+        try {
+          const r = await apiFetch(`/api/workspace-templates/${encodeURIComponent(summary.id)}`);
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data?.error?.message || 'Could not load template');
+          if (!backdrop.isConnected) return;
+          original = data.template?.content || '';
+          originalName = data.template?.name || originalName;
+          area.value = original;
+          area.disabled = false;
+          area.placeholder = 'Paste AGENTS.md content here, or use Upload file';
+          saveBtn.disabled = false;
+          loaded = true;
+          render();
+          area.focus();
+        } catch (e) {
+          toast(e.message || 'Could not load template');
+          if (backdrop.isConnected) finish(false);
+        }
+      })();
+    });
+  }
+
+  /** Modal listing workspace templates, each with Edit and Delete, plus "New template". */
+  async function openWorkspaceTemplates() {
+    let backdrop;
+    let templates = [];
+    const list = el('div', { class: 'chat-move-list chat-tpl-list' });
+    const close = () => {
+      document.removeEventListener('keydown', onKey, true);
+      backdrop.remove();
+    };
+    const onKey = e => {
+      if (e.key !== 'Escape' || !isTopModal(backdrop)) return;
+      e.stopPropagation();
+      close();
+    };
+    const formatSize = n => (n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`);
+    const renderList = () => {
+      if (!templates.length) {
+        list.replaceChildren(el('p', { class: 'chat-md-editor-hint muted-text' },
+          'No templates yet. A template holds an AGENTS.md that is copied into every workspace created from it.'));
+        return;
+      }
+      list.replaceChildren(...templates.map(t => el('div', { class: 'chat-tpl-row' },
+        el('span', { class: 'chat-tpl-name', title: t.name }, t.name),
+        el('span', { class: 'chat-md-editor-hint muted-text' }, formatSize(t.bytes || 0)),
+        el('button', {
+          type: 'button', class: 'btn small', title: 'Edit AGENTS.md (paste or upload)',
+          onclick: async () => { if (await editWorkspaceTemplate(t)) await reload(); },
+        }, 'Edit'),
+        el('button', {
+          type: 'button', class: 'btn small', title: 'Delete template', 'aria-label': `Delete template ${t.name}`,
+          onclick: async () => {
+            if (!confirm(`Delete template "${t.name}"? Existing workspaces keep their AGENTS.md.`)) return;
+            try {
+              const r = await apiFetch(`/api/workspace-templates/${encodeURIComponent(t.id)}`, { method: 'DELETE' });
+              if (!r.ok) {
+                const data = await r.json().catch(() => ({}));
+                throw new Error(data?.error?.message || 'Delete failed');
+              }
+              await reload();
+            } catch (e) {
+              toast(e.message || 'Delete failed');
+            }
+          },
+        }, '🗑'),
+      )));
+    };
+    const reload = async () => {
+      try {
+        templates = await fetchWorkspaceTemplates();
+        if (backdrop.isConnected) renderList();
+      } catch (e) {
+        toast(e.message || 'Could not load templates');
+      }
+    };
+
+    backdrop = el('div', {
+      class: 'chat-move-backdrop',
+      onmousedown: e => { if (e.target === backdrop) close(); },
+    },
+      el('div', { class: 'chat-move-dialog chat-tpl-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Workspace templates' },
+        el('h2', { class: 'chat-move-title' }, 'Workspace templates'),
+        list,
+        el('div', { class: 'chat-move-foot chat-form-foot' },
+          el('button', {
+            type: 'button', class: 'btn small',
+            onclick: async () => { if (await editWorkspaceTemplate(null)) await reload(); },
+          }, '+ New template'),
+          el('button', { type: 'button', class: 'btn small primary', onclick: close }, 'Close'),
+        ),
+      ),
+    );
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(backdrop);
+    renderList();
+    await reload();
   }
 
   async function createWorkspace() {
-    const name = window.prompt('Workspace name');
-    if (name == null) return;
+    let templates = [];
+    try {
+      templates = await fetchWorkspaceTemplates();
+    } catch {
+      // Template list is optional; create an empty workspace instead.
+    }
+    const choice = await promptNewWorkspace(templates);
+    if (!choice) return;
     try {
       const r = await apiFetch('/api/workspaces', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name: choice.name, templateId: choice.templateId || undefined }),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data?.error?.message || 'Could not create workspace');
@@ -2132,18 +2806,43 @@
     }
   }
 
-  function showMoveProgress() {
+  /**
+   * Blocking overlay for multi-step, all-or-nothing operations. `steps` are shown as a checklist;
+   * `step(i)` marks earlier steps done and step `i` as running.
+   */
+  function showOperationProgress({ title, hint = '', steps = [] }) {
+    const items = steps.map(label => el('li', { class: 'page-load-step' }, label));
     const overlay = el('div', { class: 'page-load-overlay', role: 'alert', 'aria-live': 'polite', 'aria-busy': 'true' },
       el('div', { class: 'page-load-card' },
-        el('p', { class: 'page-load-title' }, 'Moving chat…'),
-        el('p', { class: 'page-load-hint muted-text' }, 'Moving the conversation and its uploaded and downloaded files.'),
-        el('div', { class: 'page-load-bar', role: 'progressbar', 'aria-label': 'Moving chat' },
+        el('p', { class: 'page-load-title' }, title),
+        hint ? el('p', { class: 'page-load-hint muted-text' }, hint) : null,
+        el('div', { class: 'page-load-bar', role: 'progressbar', 'aria-label': title },
           el('span', { class: 'page-load-bar-indeterminate' }),
         ),
+        items.length ? el('ol', { class: 'page-load-steps' }, ...items) : null,
       ),
     );
     document.body.appendChild(overlay);
-    return () => overlay.remove();
+    return {
+      step(index) {
+        items.forEach((li, i) => {
+          li.classList.toggle('done', i < index);
+          li.classList.toggle('active', i === index);
+        });
+      },
+      close() { overlay.remove(); },
+    };
+  }
+
+  /** Run `fn` with background session polling held off so a stale list cannot resurrect deleted data. */
+  async function withSessionSyncPaused(fn) {
+    for (let i = 0; i < 100 && state.sessionSyncBusy; i++) await new Promise(r => setTimeout(r, 50));
+    state.sessionSyncBusy = true;
+    try {
+      return await fn();
+    } finally {
+      state.sessionSyncBusy = false;
+    }
   }
 
   /** Modal listing every workspace except `fromId`; resolves to a workspace id, 'new', or null. */
@@ -2201,14 +2900,23 @@
     const fromId = t.workspaceId || state.currentWorkspaceId || 'default';
     const choiceId = await pickMoveTarget(fromId);
     if (!choiceId) return;
-    let newName = '';
+    let newWorkspace = null;
     if (choiceId === 'new') {
-      const name = window.prompt('Workspace name');
-      if (name == null) return;
-      newName = name;
+      let templates = [];
+      try {
+        templates = await fetchWorkspaceTemplates();
+      } catch {
+        // Template list is optional; create an empty workspace instead.
+      }
+      newWorkspace = await promptNewWorkspace(templates, threadTitle(t));
+      if (!newWorkspace) return;
     }
 
-    const hideProgress = showMoveProgress();
+    const progress = showOperationProgress({
+      title: 'Moving chat…',
+      hint: 'Moving the conversation and its uploaded and downloaded files.',
+    });
+    const hideProgress = progress.close;
     // Hold off background polling so a stale list cannot re-add the chat to the old workspace.
     for (let i = 0; i < 100 && state.sessionSyncBusy; i++) await new Promise(r => setTimeout(r, 50));
     state.sessionSyncBusy = true;
@@ -2218,7 +2926,7 @@
         const r = await apiFetch('/api/workspaces', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name: newName }),
+          body: JSON.stringify({ name: newWorkspace.name, templateId: newWorkspace.templateId || undefined }),
         });
         const data = await r.json().catch(() => ({}));
         if (!r.ok || !data.workspace?.id) throw new Error(data?.error?.message || 'Could not create workspace');
@@ -2270,6 +2978,7 @@
 
   /** Update generating indicators without rebuilding the sidebar. */
   function patchThreadListBusyState() {
+    syncActiveFilterButton();
     const list = $('chat-thread-list');
     if (!list) return;
     list.querySelectorAll('.chat-thread-item[data-thread-id]').forEach(item => {
@@ -2305,7 +3014,7 @@
   }
 
   function buildThreadItem(s) {
-    const title = el('span', { class: 'chat-thread-item-title' }, threadTitle(s.id));
+    const title = el('span', { class: 'chat-thread-item-title' }, ...highlightedText(threadTitle(s.id), state.searchQuery.trim()));
     const busy = state.streams.has(s.id);
     const readOnly = !!s.readOnly;
     const sourceBadge = el('span', {
@@ -2704,7 +3413,7 @@
   }
 
   function accountRows() {
-    return state.accounts.filter(a => a.configDir);
+    return state.accounts.filter(a => a.configDir && !a.disabled);
   }
 
   function activeAccountConfigDir() {
@@ -2774,12 +3483,6 @@
     const titleEl = $('chat-title');
     if (titleEl) titleEl.textContent = thread ? threadTitle(thread) : 'New chat';
 
-    const meta = $('chat-sidebar-meta');
-    if (meta && state.config) {
-      const c = state.config;
-      meta.textContent = `${c.defaultModel || 'default'} · ${c.mode || 'agent'}`;
-    }
-
     const modeSel = $('chat-mode');
     if (modeSel) modeSel.value = thread?.mode || state.config?.mode || 'agent';
     renderAccountOptions();
@@ -2789,6 +3492,7 @@
   }
 
   function renderComposerState() {
+    syncActiveFilterButton();
     const busy = isBusy();
     const readOnly = isReadOnlySession();
     const noAccount = !accountRows().length;
@@ -2941,11 +3645,15 @@
     void refreshAgentStatus();
     state.statusPollTimer = setInterval(() => void refreshAgentStatus(), STATUS_POLL_MS);
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) void refreshAgentStatus();
+      if (!document.hidden) {
+        void refreshAgentStatus();
+        resumeInterruptedThreads();
+      }
     });
     window.addEventListener('online', () => {
       state.networkFailStreak = 0;
       noteNetworkRecovery();
+      resumeInterruptedThreads();
     });
     window.addEventListener('offline', () => {
       setNetworkBanner(
@@ -3189,6 +3897,7 @@
   /** Subscribe to a server-side generation (survives page refresh). */
   async function runGenerationStream(thread) {
     const msg = thread.messages[thread.messages.length - 1];
+    let sawDone = false;
     const ac = new AbortController();
     state.streams.set(thread.id, ac);
     state.stickToBottom = true;
@@ -3224,9 +3933,15 @@
           if (event.type === 'context_usage' || (event.type === 'snapshot' && event.contextWindowUsage)) {
             if (thread.id === state.activeId) renderContextUsage();
           }
-          if (event.type === 'done') break;
+          if (event.type === 'done') {
+            sawDone = true;
+            break;
+          }
         }
+        if (sawDone) break;
       }
+      // Stream closed without a terminal event: the connection dropped, not an empty reply.
+      if (!sawDone && !ac.signal.aborted) throw new TypeError('Stream ended unexpectedly (connection lost)');
       if (!msg.content && !msg.reasoning) msg.content = '(empty reply)';
     } catch (e) {
       if (e.name === 'AbortError') {
@@ -3259,6 +3974,8 @@
       renderThreadList();
       void refreshSessionCatalog();
       if (thread.id === state.activeId) $('chat-input')?.focus();
+      if (msg.interrupted) scheduleInterruptedRecovery(thread);
+      else state.recoveryAttempts.delete(thread.id);
     }
   }
 
@@ -3277,6 +3994,77 @@
       }
       applyGenerationSnapshot(gen);
       void runGenerationStream(thread);
+    }
+  }
+
+  const RECOVERY_DELAYS_MS = [1500, 4000, 10_000, 20_000, 30_000];
+
+  function scheduleInterruptedRecovery(thread) {
+    const n = state.recoveryAttempts.get(thread.id) || 0;
+    if (n >= RECOVERY_DELAYS_MS.length) return;
+    state.recoveryAttempts.set(thread.id, n + 1);
+    setTimeout(() => void recoverInterruptedThread(thread.id), RECOVERY_DELAYS_MS[n]);
+  }
+
+  /**
+   * After a dropped connection, reload the reply from the server: resume a running generation,
+   * adopt a finished reply, or re-send the prompt when the server never received it.
+   */
+  async function recoverInterruptedThread(id) {
+    const thread = state.threads.find(t => t.id === id);
+    const last = thread?.messages[thread.messages.length - 1];
+    if (!thread || last?.role !== 'assistant' || !last.interrupted || state.streams.has(id)) return;
+    if (!navigator.onLine) return; // the 'online' handler retries
+    try {
+      const gensRes = await apiFetch('/api/chat/generations');
+      if (!gensRes.ok) throw new Error(String(gensRes.status));
+      const gens = (await gensRes.json()).active || [];
+      const running = gens.find(g => g.threadId === id && g.status === 'running');
+      if (running) {
+        await reconnectActiveGenerations([running]);
+        return;
+      }
+
+      const r = await apiFetch(`/api/chat/threads/${encodeURIComponent(id)}`);
+      if (!r.ok) throw new Error(String(r.status));
+      const serverMsgs = (await r.json()).session?.messages || [];
+      const serverLast = serverMsgs[serverMsgs.length - 1];
+      const localLast = thread.messages[thread.messages.length - 1];
+      if (localLast !== last || state.streams.has(id)) return; // user acted meanwhile
+
+      const serverLen = serverLast?.content?.length || 0;
+      if (serverLast?.role === 'assistant' && !serverLast.streaming && serverLen > (last.content?.length || 0)) {
+        if (await fetchAndApplySession(id)) {
+          state.recoveryAttempts.delete(id);
+          updateSessionSnapshot(id);
+          if (id === state.activeId) {
+            renderMessages();
+            renderToolbar();
+          }
+          renderThreadList();
+        }
+        return;
+      }
+
+      // Nothing on the server: the request never made it. Re-send once the prompt is known.
+      const prev = thread.messages[thread.messages.length - 2];
+      if (!last.content?.trim() && prev?.role === 'user') {
+        thread.messages.pop();
+        toast('Connection restored — retrying…');
+        void startAssistant(thread);
+      }
+    } catch {
+      scheduleInterruptedRecovery(thread);
+    }
+  }
+
+  function resumeInterruptedThreads() {
+    for (const t of state.threads) {
+      const last = t.messages?.[t.messages.length - 1];
+      if (last?.role === 'assistant' && last.interrupted && !state.streams.has(t.id)) {
+        state.recoveryAttempts.delete(t.id);
+        void recoverInterruptedThread(t.id);
+      }
     }
   }
 
@@ -3317,6 +4105,7 @@
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
+      let sawDone = false;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -3327,6 +4116,7 @@
           const trimmed = line.trim();
           if (!trimmed.startsWith('data:')) continue;
           const data = trimmed.slice(5).trim();
+          if (data === '[DONE]') sawDone = true;
           if (!data || data === '[DONE]') continue;
           let json;
           try { json = JSON.parse(data); } catch { continue; }
@@ -3350,6 +4140,8 @@
           if (delta?.content || delta?.reasoning_content) repaint(thread, true);
         }
       }
+      // Stream closed without [DONE]: the connection dropped, not an empty reply.
+      if (!sawDone && !ac.signal.aborted) throw new TypeError('Stream ended unexpectedly (connection lost)');
       if (!msg.content && !msg.reasoning) msg.content = '(empty reply)';
     } catch (e) {
       if (e.name === 'AbortError') {
@@ -3386,6 +4178,8 @@
       renderThreadList();
       void refreshSessionCatalog();
       if (thread.id === state.activeId) $('chat-input')?.focus();
+      if (msg.interrupted) scheduleInterruptedRecovery(thread);
+      else state.recoveryAttempts.delete(thread.id);
     }
   }
 
@@ -4051,7 +4845,8 @@
     $('chat-stop')?.addEventListener('click', stopGenerating);
     $('chat-export')?.addEventListener('click', exportThread);
     $('chat-theme')?.addEventListener('click', toggleTheme);
-    $('chat-clear-all')?.addEventListener('click', clearAllThreads);
+    $('chat-active-filter')?.addEventListener('click', toggleActiveFilter);
+    $('chat-source-filter')?.addEventListener('click', toggleSourceFilter);
     $('chat-backdrop')?.addEventListener('click', () => setSidebar(false));
     $('chat-sidebar-toggle')?.addEventListener('click', () => setSidebar(!sidebarOpen()));
     $('chat-sidebar-collapse')?.addEventListener('click', () => setSidebar(false));
@@ -4077,6 +4872,7 @@
       }, 120);
     });
     $('chat-new-workspace')?.addEventListener('click', () => void createWorkspace());
+    $('chat-workspace-templates')?.addEventListener('click', () => void openWorkspaceTemplates());
 
     const wrap = messagesWrap();
     wrap?.addEventListener('scroll', () => {
