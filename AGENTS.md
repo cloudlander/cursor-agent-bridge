@@ -75,7 +75,7 @@ npm test
 ### Security (public repo)
 
 - Treat **application stdout** as sensitive when CDSW key logging is enabled (by design on CAI).
-- **Dashboard, `/chat`, `/plugins`, `/api/plugins/*`** are intentionally unauthenticated on the listener; document exposure risks; do not “fix” by requiring bridge key on those routes without an explicit product decision.
+- **Dashboard, `/chat`, `/plugins`, `/api/plugins/*`, `/api/tools/*`** are intentionally unauthenticated on the listener; document exposure risks; do not “fix” by requiring bridge key on those routes without an explicit product decision.
 - **`/v1/*` and `/health`** use bridge/CDSW auth — preserve `bridge-api-auth.ts` semantics when merging upstream.
 - Do not add dependencies without justification; prefer Node built-ins and existing stack.
 
@@ -110,6 +110,7 @@ Optional: `scripts/start-local.sh`, `scripts/env.local.sh`, `.env.example` (neve
 | Area | Location | Notes |
 |------|----------|--------|
 | HTTP server, shutdown | `src/lib/server.ts` | Upstream graceful shutdown + bridge keepalive |
+| Tools view (MCP status/enable, skills) | `src/lib/tools-manager.ts`, `tools-api.ts`, `public/chat-tools.js` | `/api/tools/*` unauthenticated; disabled MCP written to CLI `~/.cursor/projects/<slug>/mcp-disabled.json` (synced in `agent-runner.ts`); status from `agent mcp list` |
 | Plugin UI background init | `src/lib/plugins/manager.ts` (`startPluginsUiBackgroundInit`), `plugin-api.ts`, `server.ts` | CLI sync + redeploy after listen; reads skip wait; `GET /api/plugins/init-status` |
 | Route dispatch | `src/lib/request-listener.ts` | `/v1/*`, admin, chat, plugins; CDSW via `bridge-api-auth.ts` |
 | Env aliases & defaults | `src/lib/env.ts`, `src/lib/config.ts` | **`CURSOR_BRIDGE_USE_ACP=true` by default**; CDSW inbound key |

@@ -44,11 +44,13 @@
           autocomplete="off"
         />
       </div>
+      <section class="chat-tools-view" id="chat-tools-view" aria-label="Tools" hidden></section>
       <ul class="chat-thread-list" id="chat-thread-list"></ul>
       <button type="button" class="btn small chat-new-workspace" id="chat-new-workspace">+ New workspace</button>
       <div class="chat-sidebar-foot">
         <span class="mono" id="chat-sidebar-meta">…</span>
         <button type="button" class="chat-foot-btn" id="chat-clear-all" title="Delete all chats">Clear all</button>
+        <button type="button" class="chat-foot-btn chat-tools-btn" id="chat-tools-toggle" title="Tools: MCP servers and skills" aria-pressed="false"><span class="chat-tools-dot" aria-hidden="true"></span><span id="chat-tools-toggle-label">Tools</span></button>
       </div>
     </aside>
     <div class="chat-main">
@@ -164,5 +166,6 @@
   <script src="/static/vendor/xterm-addon-fit.js"></script>
   <script src="/static/chat-terminal.js"></script>
   <script src="/static/chat-app.js"></script>
+  <script src="/static/chat-tools.js"></script>
 </body>
 </html>
