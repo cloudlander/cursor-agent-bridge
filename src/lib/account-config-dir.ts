@@ -1,13 +1,14 @@
 import * as path from "node:path";
 
+import { isAccountDisabled } from "./account-disabled.js";
 import type { BridgeConfig } from "./config.js";
 import { configDirsForAccountUsage } from "./cursor-account-snapshot.js";
 
-/** Absolute config dirs the bridge may use for Cursor CLI auth. */
+/** Absolute config dirs the bridge may use for Cursor CLI auth (excludes disabled accounts). */
 export function allowedAccountConfigDirs(config: BridgeConfig): string[] {
-  return configDirsForAccountUsage(config.configDirs).map((d) =>
-    path.resolve(d),
-  );
+  return configDirsForAccountUsage(config.configDirs)
+    .map((d) => path.resolve(d))
+    .filter((d) => !isAccountDisabled(d));
 }
 
 /** Resolve a client-supplied dir when it is in the allowed set. */

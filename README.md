@@ -553,6 +553,10 @@ npx cursor-api-proxy login account3
 
 When you start the proxy (`npx cursor-api-proxy`), it finds all accounts under that directory and adds them to the rotation pool.
 
+### Disabling an account
+
+In the dashboard's Cursor account card, tick **Disabled** on an account to take it out of service without removing its login. A disabled account is hidden from the Chat account switcher and skipped by the `/v1` account pool. The last enabled account cannot be disabled. State is stored in `~/.cursor-api-proxy/disabled-accounts.json` (`POST /api/cursor-account/disabled` with `{ "configDir", "disabled" }`, unauthenticated like the rest of the dashboard).
+
 ### Manual config directories
 
 If you already have separate configuration folders (or want to specify them explicitly), override auto-discovery with `CURSOR_CONFIG_DIRS`:

@@ -1,3 +1,5 @@
+import { isAccountDisabled } from "./account-disabled.js";
+
 type AccountStatus = {
   configDir: string;
   activeRequests: number;
@@ -44,21 +46,20 @@ export class AccountPool {
    * Ignores accounts that are currently rate limited.
    */
   public getNextConfigDir(): string | undefined {
-    if (this.accounts.length === 0) {
+    const enabled = this.accounts.filter((a) => !isAccountDisabled(a.configDir));
+    if (enabled.length === 0) {
       return undefined;
     }
 
     const now = Date.now();
 
     // Filter out rate-limited accounts (unless they are all rate-limited, then just use the one that recovers soonest)
-    const availableAccounts = this.accounts.filter(
-      (a) => a.rateLimitUntil < now,
-    );
+    const availableAccounts = enabled.filter((a) => a.rateLimitUntil < now);
 
     let targetAccounts = availableAccounts;
     if (availableAccounts.length === 0) {
       // If all are rate limited, sort by who recovers first
-      targetAccounts = [...this.accounts].sort(
+      targetAccounts = [...enabled].sort(
         (a, b) => a.rateLimitUntil - b.rateLimitUntil,
       );
     }
