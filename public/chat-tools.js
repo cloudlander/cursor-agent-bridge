@@ -65,10 +65,16 @@
     toggle.setAttribute('aria-pressed', state.open ? 'true' : 'false');
     label.textContent = state.open ? 'Sessions' : 'Tools';
     const names = state.data?.summary?.unavailable || [];
+    const authNames = state.data?.summary?.authRequired || [];
     toggle.title = state.open
       ? 'Back to sessions'
       : bad
-        ? `Unavailable MCP: ${names.join(', ')}`
+        ? [
+            names.length ? `Unavailable MCP: ${names.join(', ')}` : '',
+            authNames.length ? `Authentication required: ${authNames.join(', ')}` : '',
+          ]
+            .filter(Boolean)
+            .join('; ')
         : 'Tools: MCP servers and skills';
   }
 
@@ -254,6 +260,7 @@
   const STATUS_TEXT = {
     ok: 'OK',
     unavailable: 'Unavailable',
+    auth_required: 'Authentication Required',
     disabled: 'Disabled',
     unknown: 'Unknown',
   };
@@ -287,7 +294,7 @@
           h('span', { class: 'chat-tools-tag' }, m.source === 'plugin' ? 'plugin' : m.transport),
         ),
         h('div', { class: 'chat-tools-detail mono' }, m.detail || ''),
-        m.status === 'unavailable' && m.statusDetail
+        (m.status === 'unavailable' || m.status === 'auth_required') && m.statusDetail
           ? h('div', { class: 'chat-tools-reason' }, m.statusDetail)
           : null,
       ),

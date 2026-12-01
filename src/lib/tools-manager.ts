@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import type { BridgeConfig } from "./config.js";
 import { resolveDeployTargets, defaultCursorConfigDir } from "./plugins/deploy.js";
+import { probeMcpAuth } from "./mcp-auth-probe.js";
 import { resolveMcpConfigDir, runMcpEnable } from "./plugins/mcp-enable.js";
 import { ApiError, writeFileAtomic } from "./plugins/store.js";
 import {
@@ -20,8 +21,9 @@ const MAX_SKILL_BYTES = 256 * 1024;
 const MCP_CHECK_TIMEOUT_MS = 90_000;
 const MCP_CHECK_INTERVAL_MS = 5 * 60_000;
 const MCP_CHECK_FIRST_DELAY_MS = 15_000;
+const MCP_AUTH_PROBE_TIMEOUT_MS = 20_000;
 
-export type McpHealth = "ok" | "unavailable" | "disabled" | "unknown";
+export type McpHealth = "ok" | "unavailable" | "auth_required" | "disabled" | "unknown";
 
 export type McpToolInfo = {
   name: string;
@@ -43,6 +45,7 @@ export type SkillInfo = {
 export type ToolsSummary = {
   overall: McpHealth;
   unavailable: string[];
+  authRequired: string[];
   checking: boolean;
   checkedAt: number | null;
   error?: string;
@@ -191,6 +194,8 @@ async function agentWorkspaceDirs(config: BridgeConfig): Promise<string[]> {
 
 type CheckState = {
   statuses: Map<string, { status: McpHealth; detail?: string }>;
+  /** Auth-status tool per stdio server (null: has none), keyed by its launch command so edits re-probe. */
+  authTools: Map<string, { sig: string; tool: string | null }>;
   checkedAt: number | null;
   checking: boolean;
   error?: string;
@@ -200,6 +205,7 @@ type CheckState = {
 
 const check: CheckState = {
   statuses: new Map(),
+  authTools: new Map(),
   checkedAt: null,
   checking: false,
   inflight: null,
@@ -209,7 +215,6 @@ const check: CheckState = {
 const ANSI_RE = /\u001b\[[0-9;]*m/g;
 
 const STATUS_LABELS: Record<string, string> = {
-  requires_authentication: "Requires authentication",
   unapproved: "Needs approval",
   error: "Connection error",
   loading: "Still loading",
@@ -226,7 +231,9 @@ export function parseMcpListOutput(
     const raw = m[2].toLowerCase();
     if (raw === "ready") out.set(m[1], { status: "ok" });
     else if (raw === "disabled") out.set(m[1], { status: "disabled" });
-    else out.set(m[1], { status: "unavailable", detail: STATUS_LABELS[raw] ?? raw });
+    else if (raw === "requires_authentication") {
+      out.set(m[1], { status: "auth_required", detail: "Authentication required" });
+    } else out.set(m[1], { status: "unavailable", detail: STATUS_LABELS[raw] ?? raw });
   }
   return out;
 }
@@ -258,6 +265,41 @@ function runMcpList(config: BridgeConfig): Promise<string> {
   });
 }
 
+/**
+ * Servers the CLI reports ready can still hold an expired login. When a stdio server
+ * exposes an auth-status tool (see mcp-auth-probe.ts), downgrade it to auth_required.
+ */
+async function applyAuthProbes(
+  config: BridgeConfig,
+  statuses: Map<string, { status: McpHealth; detail?: string }>,
+): Promise<void> {
+  const servers = configuredServers(config);
+  await Promise.all(
+    [...statuses].map(async ([name, st]) => {
+      const def = servers[name];
+      if (st.status !== "ok" || !def || typeof def.command !== "string" || typeof def.url === "string") {
+        return;
+      }
+      const sig = JSON.stringify([def.command, def.args]);
+      const cached = check.authTools.get(name);
+      const known = cached?.sig === sig ? cached.tool : undefined;
+      if (known === null) return;
+      const probe = await probeMcpAuth(def, {
+        timeoutMs: MCP_AUTH_PROBE_TIMEOUT_MS,
+        knownTool: known,
+      });
+      if (!probe) return;
+      check.authTools.set(name, { sig, tool: probe.tool });
+      if (probe.auth?.required) {
+        statuses.set(name, {
+          status: "auth_required",
+          detail: probe.auth.detail || "Authentication required",
+        });
+      }
+    }),
+  );
+}
+
 /** Run one status check; concurrent callers share it. */
 export function refreshMcpStatus(config: BridgeConfig): Promise<void> {
   if (check.inflight) return check.inflight;
@@ -274,7 +316,9 @@ export function refreshMcpStatus(config: BridgeConfig): Promise<void> {
       if (configured.length && configured.every((n) => disabled.has(n))) {
         check.statuses = new Map();
       } else {
-        check.statuses = parseMcpListOutput(await runMcpList(config));
+        const parsed = parseMcpListOutput(await runMcpList(config));
+        await applyAuthProbes(config, parsed);
+        check.statuses = parsed;
       }
       check.error = undefined;
     } catch (err) {
@@ -347,11 +391,16 @@ export function listMcpTools(config: BridgeConfig): McpToolInfo[] {
 
 export function summarizeTools(mcp: McpToolInfo[]): ToolsSummary {
   const unavailable = mcp.filter((m) => m.status === "unavailable").map((m) => m.name);
-  const known = mcp.some((m) => m.status === "ok" || m.status === "unavailable");
-  const overall: McpHealth = unavailable.length ? "unavailable" : known ? "ok" : "unknown";
+  const authRequired = mcp.filter((m) => m.status === "auth_required").map((m) => m.name);
+  const known = mcp.some(
+    (m) => m.status === "ok" || m.status === "unavailable" || m.status === "auth_required",
+  );
+  const overall: McpHealth =
+    unavailable.length || authRequired.length ? "unavailable" : known ? "ok" : "unknown";
   return {
     overall,
     unavailable,
+    authRequired,
     checking: check.checking,
     checkedAt: check.checkedAt,
     error: check.error,

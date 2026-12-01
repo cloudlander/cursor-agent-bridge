@@ -3018,6 +3018,7 @@ body.chat-right-panel-dragging * {
 .chat-tools-pill { font-size: 11px; font-weight: 600; padding: 2px 10px; border-radius: 10px; white-space: nowrap; color: var(--muted); background: var(--panel-2); }
 .chat-tools-pill.ok { color: #fff; background: var(--green); }
 .chat-tools-pill.unavailable { color: #fff; background: var(--red); }
+.chat-tools-pill.auth_required { color: #1a1a1a; background: var(--yellow); }
 .chat-tools-switch { width: 16px; height: 16px; cursor: pointer; accent-color: var(--green); flex: none; margin-left: auto; }
 .chat-tools-editor { margin-top: 16px; padding: 12px; display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--panel); }
 .chat-tools-editor-title { font-size: 13px; font-weight: 600; }

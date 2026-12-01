@@ -27,8 +27,7 @@ describe("parseMcpListOutput", () => {
     );
     expect(m.get("a")).toEqual({ status: "ok" });
     expect(m.get("b")).toEqual({ status: "disabled" });
-    expect(m.get("c")?.status).toBe("unavailable");
-    expect(m.get("c")?.detail).toBe("Requires authentication");
+    expect(m.get("c")).toEqual({ status: "auth_required", detail: "Authentication required" });
     expect(m.get("d")?.status).toBe("unavailable");
     expect(m.size).toBe(4);
   });
@@ -147,6 +146,10 @@ describe("tools on disk", () => {
     expect(
       summarizeTools([{ ...mcp[1], status: "unavailable" }]).unavailable,
     ).toEqual(["plugin-p-two"]);
+    const auth = summarizeTools([{ ...mcp[1], status: "auth_required" }]);
+    expect(auth.authRequired).toEqual(["plugin-p-two"]);
+    expect(auth.unavailable).toEqual([]);
+    expect(auth.overall).toBe("unavailable");
   });
 
   it("adds disabled servers to a workspace's CLI disabled list without removing others", () => {
