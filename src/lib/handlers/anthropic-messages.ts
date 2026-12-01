@@ -37,7 +37,7 @@ import { normalizeAssistantReplyText } from "../assistant-text-dedupe.js";
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveRequestMode } from "../resolve-mode.js";
-import { resolveWorkspace } from "../workspace.js";
+import { resolveAgentWorkspace } from "../workspaces.js";
 import { sanitizeMessages, sanitizeSystem } from "../sanitize.js";
 import {
   getNextAccountConfigDir,
@@ -507,7 +507,11 @@ export async function handleAnthropicMessages(
   let workspaceDir: string;
   let tempDir: string | undefined;
   try {
-    const ws = resolveWorkspace(config, headerWs, effectiveChatOnly);
+    const ws = await resolveAgentWorkspace(config, {
+      headerWs,
+      chatOnly: effectiveChatOnly,
+      fromWebChat: false,
+    });
     workspaceDir = ws.workspaceDir;
     tempDir = ws.tempDir;
   } catch (e) {

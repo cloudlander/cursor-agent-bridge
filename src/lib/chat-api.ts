@@ -11,9 +11,8 @@ import {
   saveChatUpload,
   tempChatUploadPath,
 } from "./chat-attachments.js";
-import { ChatMoveError, moveChatToWorkspace } from "./chat-move.js";
+import { ChatMoveError, deleteChatWithFiles, moveChatToWorkspace } from "./chat-move.js";
 import {
-  deleteWebThread,
   getChatSession,
   listChatSessions,
   migrateLocalThreads,
@@ -411,7 +410,7 @@ export async function handleChatApi(
       json(res, 404, { error: { message: "Not found", code: "not_found" } });
       return;
     }
-    const removed = await deleteWebThread(config, id, queryParam(req, "workspaceId"));
+    const removed = await deleteChatWithFiles(config, id, queryParam(req, "workspaceId"));
     if (!removed) {
       json(res, 404, {
         error: {

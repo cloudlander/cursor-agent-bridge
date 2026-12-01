@@ -334,7 +334,7 @@ export async function listAllWebThreads(config: BridgeConfig): Promise<WebChatTh
   return threads;
 }
 
-const PLACEHOLDER_CHAT_TITLE = "New chat";
+export const PLACEHOLDER_CHAT_TITLE = "New chat";
 
 function truncateTitle(text: string, max = 48): string {
   const t = text.trim().replace(/\s+/g, " ");
@@ -361,7 +361,7 @@ function storedWebThreadTitle(title: string | null | undefined): string | null {
   return title!.trim();
 }
 
-function displayWebThreadTitle(thread: Pick<WebChatThread, "title" | "messages">): string {
+export function displayWebThreadTitle(thread: Pick<WebChatThread, "title" | "messages">): string {
   return storedWebThreadTitle(thread.title) || autoTitleFromMessages(thread.messages) || PLACEHOLDER_CHAT_TITLE;
 }
 
@@ -794,12 +794,11 @@ export async function listChatSessions(
     return workspaceIdForAgentCwd(config, session.cwd, records) === workspaceId;
   });
 
-  const apiSummaries =
-    workspaceId === DEFAULT_WORKSPACE_ID
-      ? (await readApiSessions(config))
-          .filter((session) => !webIds.has(session.id))
-          .map(apiSessionSummary)
-      : [];
+  // Sessions without a recorded cwd (older records) belong to Default.
+  const apiSummaries = (await readApiSessions(config))
+    .filter((session) => !webIds.has(session.id))
+    .filter((session) => workspaceIdForAgentCwd(config, session.cwd, records) === workspaceId)
+    .map(apiSessionSummary);
 
   const discoveredSummaries = discovered.map(({ messages: _m, transcriptPath: _p, ...rest }) => rest);
 

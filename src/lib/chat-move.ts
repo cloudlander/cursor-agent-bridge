@@ -7,12 +7,20 @@ import {
 } from "./chat-attachments.js";
 import type { BridgeConfig } from "./config.js";
 import {
+  deleteWebThread,
+  displayWebThreadTitle,
+  PLACEHOLDER_CHAT_TITLE,
   readWorkspaceChatStore,
   relocateWebThread,
   type WebChatThread,
 } from "./chat-store.js";
 import { getGeneration } from "./web-chat-generation.js";
-import { getWorkspace, resolveAgentWorkspace } from "./workspaces.js";
+import {
+  AGENTS_MD_NAME,
+  getWorkspace,
+  listWorkspaces,
+  resolveAgentWorkspace,
+} from "./workspaces.js";
 
 export class ChatMoveError extends Error {
   constructor(
@@ -72,11 +80,80 @@ function rewriteThreadPaths(
   return JSON.parse(json) as WebChatThread;
 }
 
+/**
+ * Top-level entries of a workspace directory named like the chat: exact
+ * (case-sensitive) name or a leading match. Dot entries and AGENTS.md are never
+ * touched. Nothing matches for untitled chats or when another chat shares the name.
+ */
+export function sessionNamedEntries(
+  workspaceDir: string,
+  thread: WebChatThread,
+  otherThreads: WebChatThread[],
+): string[] {
+  const title = displayWebThreadTitle(thread);
+  if (title === PLACEHOLDER_CHAT_TITLE) return [];
+  if (otherThreads.some((t) => displayWebThreadTitle(t) === title)) return [];
+  const prefix = title.endsWith("…") ? title.slice(0, -1) : title;
+  if (!prefix || prefix.includes("/") || prefix.includes("\0")) return [];
+  let names: string[];
+  try {
+    names = fs.readdirSync(workspaceDir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => n.startsWith(prefix) && !n.startsWith(".") && n !== AGENTS_MD_NAME)
+    .map((n) => path.join(workspaceDir, n));
+}
+
+function moveEntry(from: string, to: string): void {
+  try {
+    fs.renameSync(from, to);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+    fs.cpSync(from, to, { recursive: true, errorOnExist: true });
+    fs.rmSync(from, { recursive: true, force: true });
+  }
+}
+
 export type MoveChatResult = {
   workspaceId: string;
   threadId: string;
   movedFiles: number;
+  /** Workspace entries named after the chat that moved with it. */
+  movedNamedEntries: number;
 };
+
+/** Delete a web chat plus workspace files/directories named after it. */
+export async function deleteChatWithFiles(
+  config: BridgeConfig,
+  id: string,
+  workspaceId?: string,
+): Promise<boolean> {
+  const records = workspaceId
+    ? [await getWorkspace(config, workspaceId)]
+    : await listWorkspaces(config);
+  for (const record of records) {
+    if (!record) continue;
+    const store = await readWorkspaceChatStore(config, record.id);
+    const thread = store.threads.find((t) => t.id === id);
+    if (!thread) continue;
+    const { workspaceDir } = await resolveAgentWorkspace(config, {
+      workspaceId: record.id,
+      chatOnly: false,
+      fromWebChat: true,
+    });
+    const entries = sessionNamedEntries(
+      realOrResolved(workspaceDir),
+      thread,
+      store.threads.filter((t) => t.id !== id),
+    );
+    if (!(await deleteWebThread(config, id, record.id))) return false;
+    for (const entry of entries) fs.rmSync(entry, { recursive: true, force: true });
+    return true;
+  }
+  return deleteWebThread(config, id, workspaceId);
+}
 
 /**
  * Move a web chat and the uploads/outputs it references into another workspace.
@@ -125,6 +202,7 @@ export async function moveChatToWorkspace(
   );
 
   const copied: Array<{ from: string; to: string; fromRel: string; toRel: string }> = [];
+  let named: string[] = [];
   try {
     for (const file of files) {
       const fromRel = path.relative(srcDir, file);
@@ -133,6 +211,11 @@ export async function moveChatToWorkspace(
       fs.copyFileSync(file, dest, fs.constants.COPYFILE_FICLONE);
       copied.push({ from: file, to: dest, fromRel, toRel: path.relative(dstDir, dest) });
     }
+    named = sessionNamedEntries(
+      srcDir,
+      thread,
+      srcStore.threads.filter((t) => t.id !== threadId),
+    ).filter((e) => e !== dstDir && !isInside(e, dstDir));
     const moved = rewriteThreadPaths(thread, copied, srcDir);
     await relocateWebThread(config, {
       fromWorkspaceId: from.id,
@@ -147,5 +230,9 @@ export async function moveChatToWorkspace(
   for (const c of copied) {
     if (!stillShared.has(c.from)) fs.rmSync(c.from, { force: true });
   }
-  return { workspaceId: to.id, threadId, movedFiles: copied.length };
+  for (const entry of named) {
+    fs.mkdirSync(dstDir, { recursive: true });
+    moveEntry(entry, uniqueDestPath(path.join(dstDir, path.basename(entry))));
+  }
+  return { workspaceId: to.id, threadId, movedFiles: copied.length, movedNamedEntries: named.length };
 }

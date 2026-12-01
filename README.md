@@ -523,7 +523,9 @@ CLI flags:
 
 Optional per-request overrides:
 
-- Header `X-Cursor-Workspace: <path>`, subdirectory of `CURSOR_BRIDGE_WORKSPACE` when using a real workspace (see `CURSOR_BRIDGE_CHAT_ONLY_WORKSPACE`). In chat-only mode the agent cwd stays a temp dir; this value is still passed through as a short `X-Cursor-Workspace=` line in the preamble.
+- Workspace templates: the 📋 button in the Web Chat sidebar manages named `AGENTS.md` templates (paste, or upload a local file; stored in `workspace-templates.json`, 1 MB each). "New workspace" offers a template drop-down and copies the chosen `AGENTS.md` into the new workspace. API (unauthenticated like the rest of `/api/workspaces`): `GET`/`POST /api/workspace-templates`, `GET`/`PUT`/`DELETE /api/workspace-templates/:id`, and `POST /api/workspaces` accepts an optional `templateId`.
+- API workspace: `/v1/*` agent runs use the workspace chosen in Web Chat (📝 Edit → "Use this workspace for API requests"; default `Default`, stored in `workspaces.json`, `GET /api/workspaces` → `apiWorkspaceId`, `PUT /api/workspaces/api-workspace` `{ "id" }`). Has no effect in chat-only mode (temp dir). An `X-Cursor-Workspace` header overrides it.
+- Header `X-Cursor-Workspace: <absolute path | workspace name | workspace id>`. An absolute path must be an existing directory under `CURSOR_BRIDGE_WORKSPACE`; a plain name (case-insensitive) or id must match a workspace in the registry (`GET /api/workspaces`). Anything else, including an ambiguous name, is rejected immediately with `400` `invalid_workspace` (also in chat-only mode). The agent always runs in the resolved absolute path. In chat-only mode the agent cwd stays a temp dir; this value is still passed through as a short `X-Cursor-Workspace=` line in the preamble.
 - Header `X-Cursor-Proxy-Client: <label>` (optional), shown as `client=` if `X-Cursor-Invoke-From` is not set.
 - Header `X-Cursor-Invoke-From: <label>` (optional), preferred for `client=` (e.g. `claude-cli`, `cursor-claude-extension`).
 - Header `X-Cursor-Mode: <agent|ask|plan>` or JSON body field `mode`, execution mode for that request (body wins over header).
