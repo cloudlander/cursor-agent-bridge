@@ -62,6 +62,22 @@ rl.on("line", (l) => {
     expect(await run(null)).toEqual({ tool: null });
   });
 
+  it("expands ${env:NAME} in the server env like the CLI does", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-probe-"));
+    const file = path.join(dir, "server.cjs");
+    fs.writeFileSync(file, serverScript(false).replace("authRequired: false", "authRequired: process.env.PROBE_KEY !== 'real'"));
+    process.env.PROBE_SRC = "real";
+    try {
+      const probe = await probeMcpAuth(
+        { command: process.execPath, args: [file], env: { PROBE_KEY: "${env:PROBE_SRC}" } },
+        { timeoutMs: 10_000 },
+      );
+      expect(probe?.auth?.required).toBe(false);
+    } finally {
+      delete process.env.PROBE_SRC;
+    }
+  });
+
   it("returns null for an unstartable command", async () => {
     expect(await probeMcpAuth({ command: "/nonexistent/bin" }, { timeoutMs: 2000 })).toBeNull();
   });

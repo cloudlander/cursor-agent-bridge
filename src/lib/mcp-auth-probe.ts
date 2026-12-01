@@ -64,9 +64,10 @@ export function probeMcpAuth(
   const defEnv =
     def.env && typeof def.env === "object"
       ? Object.fromEntries(
-          Object.entries(def.env as Record<string, unknown>).filter(
-            (e): e is [string, string] => typeof e[1] === "string",
-          ),
+          Object.entries(def.env as Record<string, unknown>)
+            .filter((e): e is [string, string] => typeof e[1] === "string")
+            // The CLI expands ${env:NAME} in mcp.json; do the same so the probe sees real values.
+            .map(([k, v]) => [k, v.replace(/\$\{env:([^}]+)\}/g, (_, n: string) => process.env[n] ?? "")]),
         )
       : {};
 
