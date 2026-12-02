@@ -123,14 +123,20 @@ if [[ ${WITH_APPS} -eq 1 && -d "${STAGE}/apps" ]]; then
     aside "${APPS_DIR}" apps "${rel}"
     cp -a "${src}" "${APPS_DIR}/${rel}"
     rewrite_paths "${APPS_DIR}/${rel}"
-    # Drop the stale pid so nothing signals an unrelated process after the restore
+    # Drop the stale pid so nothing signals an unrelated process after the restore.
+    # heartbeatAt is required by the catalog reader; reset it to now (the app shows
+    # offline until the supervisor starts it). A versioned cursor-agent node that no
+    # longer exists is remapped to the stable ~/.local/bin/node symlink.
     if command -v python3 >/dev/null 2>&1; then
-      python3 - "${APPS_DIR}/${rel}" <<'PY'
-import json, sys
-p = sys.argv[1]
+      python3 - "${APPS_DIR}/${rel}" "${HOME}/.local/bin/node" <<'PY'
+import json, os, re, sys, datetime
+p, stable_node = sys.argv[1], sys.argv[2]
 d = json.load(open(p))
 d.pop("pid", None)
-d.pop("heartbeatAt", None)
+d["heartbeatAt"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+cmd = (d.get("launch") or {}).get("command")
+if cmd and re.search(r"/cursor-agent/versions/[^/]+/node$", cmd) and not os.path.exists(cmd):
+    d["launch"]["command"] = stable_node
 json.dump(d, open(p, "w"), indent=2)
 PY
     fi
