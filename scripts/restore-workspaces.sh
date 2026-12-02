@@ -71,7 +71,9 @@ tar -C "${STAGE}" -xzf "${ARCHIVE}"
 [[ -d "${STAGE}/state" ]] || { echo "Invalid archive (no state/ dir)" >&2; exit 1; }
 
 manifest_get() {
-  sed -n "s/^$1=//p" "${STAGE}/MANIFEST.txt" 2>/dev/null | head -n1
+  # Collapse "//" and drop a trailing "/" (HOME may have been set with one) so the
+  # value matches the paths actually stored in state files.
+  sed -n "s/^$1=//p" "${STAGE}/MANIFEST.txt" 2>/dev/null | head -n1 | sed -E 's#/+#/#g; s#(.)/$#\1#'
 }
 OLD_HOME="$(manifest_get home)"
 OLD_STATE="$(manifest_get state_dir)"
@@ -106,6 +108,9 @@ for item in "${WORKSPACE_STATE_ITEMS[@]}"; do
   aside "${STATE_DIR}" state "${item}"
 done
 cp -a "${STAGE}/state/." "${STATE_DIR}/"
+# API sessions store the agent cwd as an absolute path; the sidebar maps it to a workspace
+# by location, so it must point at the current state dir.
+[[ -f "${STATE_DIR}/api-sessions.json" ]] && rewrite_paths "${STATE_DIR}/api-sessions.json"
 
 # ── apps ──
 restored_apps=0
