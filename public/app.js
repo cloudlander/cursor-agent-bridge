@@ -444,8 +444,9 @@
     const canDeleteAny = configuredAccounts.length > 1;
 
     const blocks = data.accounts.map(acc => {
-      const headBits = [acc.name];
+      const headBits = [acc.provider === 'claude' ? `✳ ${acc.name}` : acc.name];
       if (acc.email) headBits.push(acc.email);
+      else if (acc.provider === 'claude' && acc.displayName) headBits.push(acc.displayName);
       const canRemove =
         canDeleteAny &&
         acc.configDir &&
@@ -987,6 +988,262 @@
     }
   }
 
+
+  // ── Claude Code account form ──────────────────────────────────────────
+  const CLAUDE_FIELD_LABELS = {
+    ANTHROPIC_API_KEY: 'API key',
+    ANTHROPIC_BASE_URL: 'Base URL',
+    CLAUDE_CODE_OAUTH_TOKEN: 'Subscription token',
+    ANTHROPIC_AUTH_TOKEN: 'Auth token',
+    ANTHROPIC_CUSTOM_HEADERS: 'Custom headers (one per line)',
+    AWS_REGION: 'AWS region',
+    AWS_ACCESS_KEY_ID: 'AWS access key ID',
+    AWS_SECRET_ACCESS_KEY: 'AWS secret access key',
+    AWS_SESSION_TOKEN: 'AWS session token',
+    AWS_PROFILE: 'AWS profile',
+    AWS_BEARER_TOKEN_BEDROCK: 'Bedrock bearer token',
+    ANTHROPIC_BEDROCK_BASE_URL: 'Bedrock base URL',
+    CLOUD_ML_REGION: 'Cloud region',
+    ANTHROPIC_VERTEX_PROJECT_ID: 'Vertex project ID',
+    GOOGLE_APPLICATION_CREDENTIALS: 'Credentials file path',
+    ANTHROPIC_VERTEX_BASE_URL: 'Vertex base URL',
+  };
+  const CLAUDE_MULTILINE = new Set(['ANTHROPIC_CUSTOM_HEADERS']);
+  const CLAUDE_STEPS = [
+    ['install', 'Install Claude Code runtime'],
+    ['verify', 'Verify credentials'],
+    ['register', 'Add account'],
+  ];
+
+  const claude = {
+    options: null,
+    values: {},
+    pollTimer: null,
+    onSuccess: null,
+    lastSession: null,
+  };
+
+  async function claudeApi(url, opts) {
+    const r = await fetch(typeof bridgePath === 'function' ? bridgePath(url) : url, opts);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const err = new Error(data.error || `${r.status} ${r.statusText}`);
+      err.status = r.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function claudeProfile() {
+    const id = $('claude-profile').value;
+    return claude.options.profiles.find(p => p.id === id);
+  }
+
+  function claudeField(key, required) {
+    const secret = claude.options.secretKeys.includes(key);
+    const id = `claude-env-${key}`;
+    const control = CLAUDE_MULTILINE.has(key)
+      ? el('textarea', { id, 'data-env': key, spellcheck: 'false', autocomplete: 'off' })
+      : el('input', {
+        id,
+        'data-env': key,
+        type: secret ? 'password' : 'text',
+        autocomplete: secret ? 'new-password' : 'off',
+        spellcheck: 'false',
+      });
+    control.value = claude.values[key] || '';
+    control.addEventListener('input', () => { claude.values[key] = control.value; });
+    return el('div', { class: 'claude-field' },
+      el('label', { for: id },
+        (CLAUDE_FIELD_LABELS[key] || key) + (required ? ' *' : ''),
+        el('span', { class: 'mono' }, key)),
+      control,
+    );
+  }
+
+  function renderClaudeFields() {
+    const profile = claudeProfile();
+    $('claude-profile-hint').textContent = profile.hint;
+    $('claude-fields').replaceChildren(
+      ...profile.required.map(k => claudeField(k, true)),
+      ...profile.optional.map(k => claudeField(k, false)),
+    );
+  }
+
+  function renderClaudeForm() {
+    const o = claude.options;
+    const select = $('claude-profile');
+    select.replaceChildren(...o.profiles.map(p => el('option', { value: p.id }, p.label)));
+    if (!claude.values.__profile) claude.values.__profile = o.profiles[0].id;
+    select.value = claude.values.__profile;
+    $('claude-advanced-fields').replaceChildren(...o.advanced.map(k => claudeField(k, false)));
+    renderClaudeFields();
+    $('claude-name').placeholder = o.suggestedName;
+    $('claude-runtime-note').textContent = o.runtime.installed
+      ? `Claude Code runtime ${o.runtime.version} is already installed.`
+      : `First use downloads the Claude Code runtime ${o.runtime.version} (about 470 MB) into ~/.cursor-api-proxy/runtimes/claude/. This takes a minute or two.`;
+  }
+
+  function showClaudeView(view) {
+    $('claude-account-form').classList.toggle('hidden', view !== 'form');
+    $('claude-progress').classList.toggle('hidden', view !== 'progress');
+  }
+
+  function stopClaudePoll() {
+    if (claude.pollTimer) clearInterval(claude.pollTimer);
+    claude.pollTimer = null;
+  }
+
+  function renderClaudeProgress(session) {
+    claude.lastSession = session;
+    const at = CLAUDE_STEPS.findIndex(([id]) => id === session.step);
+    const rows = CLAUDE_STEPS.map(([id, label], i) => {
+      let cls = '';
+      let mark = '○';
+      let text = label;
+      if (session.status === 'success' || i < at) {
+        cls = 'done';
+        mark = '✓';
+      } else if (i === at) {
+        cls = session.status === 'failed' ? 'failed' : 'active';
+        mark = session.status === 'failed' ? '✕' : '…';
+      }
+      if (id === 'install' && cls === 'done' && !session.runtimeInstalled) text += ' (already installed)';
+      return el('li', { class: cls }, el('span', { class: 'mark' }, mark), text);
+    });
+    $('claude-steps').replaceChildren(...rows);
+
+    const log = $('claude-log');
+    const showLog = session.step === 'install' && session.log.length > 0;
+    log.classList.toggle('hidden', !showLog);
+    if (showLog) {
+      log.textContent = session.log.slice(-12).join('\n');
+      log.scrollTop = log.scrollHeight;
+    }
+    $('claude-progress-note').textContent = session.status !== 'running' ? '' :
+      session.step === 'install' && session.runtimeInstalled
+        ? 'Downloading about 470 MB. Keep this window open or close it; the install continues.'
+        : session.step === 'verify' ? 'Sending a short test message to Claude…' : '';
+    $('claude-progress-error').textContent = session.status === 'failed' ? (session.error || 'Failed') : '';
+    $('claude-back').classList.toggle('hidden', session.status === 'running');
+    $('claude-back').textContent = session.status === 'success' ? 'Done' : 'Back to form';
+  }
+
+  function onClaudeSessionDone(session) {
+    stopClaudePoll();
+    if (session.status !== 'success') return;
+    claude.values = {};
+    toast(`Claude Code account "${session.accountName}" added`, 'ok', 5000);
+    if (claude.onSuccess) claude.onSuccess();
+    refreshCursorAccount();
+    refreshStatus();
+  }
+
+  function pollClaudeSession(sessionId) {
+    stopClaudePoll();
+    const tick = async () => {
+      try {
+        const session = await claudeApi(`/api/claude-account/status?session=${encodeURIComponent(sessionId)}`);
+        renderClaudeProgress(session);
+        if (session.status !== 'running') onClaudeSessionDone(session);
+      } catch (e) {
+        stopClaudePoll();
+        renderClaudeProgress({
+          status: 'failed', step: 'install', log: [], runtimeInstalled: false,
+          error: e.status === 404 ? 'The add-account session ended. Reload the dashboard and try again.' : e.message,
+        });
+      }
+    };
+    claude.pollTimer = setInterval(tick, 1500);
+    void tick();
+  }
+
+  async function openClaudeAccountDialog(onSuccess) {
+    claude.onSuccess = onSuccess || null;
+    $('claude-form-error').textContent = '';
+    try {
+      claude.options = await claudeApi('/api/claude-account/options');
+    } catch (e) {
+      toast(`Could not load Claude Code options: ${e.message}`, 'err');
+      return;
+    }
+    renderClaudeForm();
+    showClaudeView('form');
+    $('claude-account-dialog').showModal();
+    try {
+      const active = await claudeApi('/api/claude-account/status');
+      if (active.status === 'running') {
+        showClaudeView('progress');
+        renderClaudeProgress(active);
+        pollClaudeSession(active.sessionId);
+      }
+    } catch {
+      /* no add in progress */
+    }
+  }
+
+  function closeClaudeAccountDialog() {
+    // A running add continues on the server; reopening the dialog resumes it.
+    stopClaudePoll();
+    $('claude-account-dialog').close();
+  }
+
+  async function submitClaudeAccount(event) {
+    event.preventDefault();
+    const profile = claudeProfile();
+    const keys = [...profile.required, ...profile.optional, ...claude.options.advanced];
+    const secrets = {};
+    for (const key of keys) {
+      const value = (claude.values[key] || '').trim();
+      if (value) secrets[key] = value;
+    }
+    const missing = profile.required.find(k => !secrets[k]);
+    if (missing) {
+      $('claude-form-error').textContent = `${CLAUDE_FIELD_LABELS[missing] || missing} is required`;
+      return;
+    }
+    $('claude-form-error').textContent = '';
+    $('claude-submit').disabled = true;
+    try {
+      const session = await claudeApi('/api/claude-account', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          profile: profile.id,
+          label: $('claude-label').value.trim() || undefined,
+          name: $('claude-name').value.trim() || undefined,
+          secrets,
+        }),
+      });
+      showClaudeView('progress');
+      renderClaudeProgress(session);
+      pollClaudeSession(session.sessionId);
+    } catch (e) {
+      $('claude-form-error').textContent = e.message;
+    } finally {
+      $('claude-submit').disabled = false;
+    }
+  }
+
+  function bindClaudeAccountForm() {
+    $('claude-profile').addEventListener('change', (e) => {
+      claude.values.__profile = e.target.value;
+      renderClaudeFields();
+    });
+    $('claude-account-form').addEventListener('submit', (e) => void submitClaudeAccount(e));
+    $('claude-account-close').addEventListener('click', closeClaudeAccountDialog);
+    $('claude-account-dialog').addEventListener('close', stopClaudePoll);
+    $('claude-back').addEventListener('click', () => {
+      if (claude.lastSession && claude.lastSession.status === 'success') closeClaudeAccountDialog();
+      else showClaudeView('form');
+    });
+    $('claude-account-add-btn').addEventListener('click', () => void openClaudeAccountDialog());
+    $('claude-account-gate-btn').addEventListener('click', () => void openClaudeAccountDialog(async () => {
+      await ensureAgentAuth();
+      startDashboardPolling();
+    }));
+  }
+
   async function ensureAgentAuth() {
     try {
       const auth = await fetchJSON('/api/agent-auth');
@@ -1077,6 +1334,7 @@
     if (addAcctBtn) {
       addAcctBtn.addEventListener('click', () => void beginAddCursorAccount());
     }
+    bindClaudeAccountForm();
     $('agent-oauth-close').addEventListener('click', () => {
       $('agent-oauth-dialog').close();
     });

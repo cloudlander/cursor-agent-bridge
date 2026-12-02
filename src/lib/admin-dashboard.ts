@@ -17,6 +17,10 @@ import { handleWorkspaceTemplatesApi, workspaceTemplatesApiMatches } from "./wor
 import { handlePluginApi, pluginApiMatches } from "./plugins/plugin-api.js";
 import { handleToolsApi, toolsApiMatches } from "./tools-api.js";
 import {
+  claudeAccountApiMatches,
+  handleClaudeAccountApi,
+} from "./claude-account-api.js";
+import {
   handleMcpOAuthCallback,
   mcpOAuthCallbackMatches,
 } from "./plugins/mcp-oauth-callback.js";
@@ -400,6 +404,7 @@ export function adminDashboardMatches(
   if (workspaceApiMatches(req)) return true;
   if (workspaceTemplatesApiMatches(req)) return true;
   if (toolsApiMatches(req)) return true;
+  if (claudeAccountApiMatches(req)) return true;
   if (chatApiMatches(req)) return true;
   if (terminalApiMatches(req)) return true;
   return false;
@@ -455,6 +460,10 @@ export function handleAdminDashboard(
   }
   if (toolsApiMatches(req)) {
     void handleToolsApi(req, res, config);
+    return;
+  }
+  if (claudeAccountApiMatches(req)) {
+    void handleClaudeAccountApi(req, res, config);
     return;
   }
   if (chatApiMatches(req)) {

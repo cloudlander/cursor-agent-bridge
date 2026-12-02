@@ -66,7 +66,25 @@ Any profile can also set `HTTPS_PROXY`, `ANTHROPIC_MODEL`, `MAX_THINKING_TOKENS`
 
 Each run gets a fresh temporary `CLAUDE_CONFIG_DIR`, seeded from `claude-home/` and deleted when the run ends. Session transcripts and `.claude.json` never reach the account directory.
 
-### Creating an account by hand (until the dashboard form ships)
+### Adding an account from the dashboard
+
+**Agent accounts → Add Claude Code** (or **Use Claude Code instead** on the sign-in gate) opens a form: sign-in method, the variables for that method, optional advanced settings, a display name and the account folder name. Submitting runs three steps, shown in a progress dialog that you can close and reopen while it runs:
+
+1. **Install runtime**: installs the pinned adapter once (skipped when already installed).
+2. **Verify credentials**: sends one short test message to Claude. A failure removes the account folder, keeps the runtime and shows the first auth error line with credential values masked.
+3. **Add account**: writes `verifiedAt` and registers the account in the pool.
+
+API (unauthenticated like the rest of the dashboard; the body carries credentials and is never logged):
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/api/claude-account/options` | Profiles, form fields, secret keys, runtime install state |
+| `POST` | `/api/claude-account` | `{ "profile", "secrets": { KEY: value }, "label?", "name?" }` → `202` with a session |
+| `GET` | `/api/claude-account/status?session=<id>` | Session step, status, install log tail and error. Without `session`, the running one |
+
+Only one add runs at a time (`409` otherwise). `CLAUDE_CODE_EXECUTABLE` is not accepted by the form because it runs an arbitrary binary; set it by hand in `secrets.env`. Remove an account with **Remove** on its card.
+
+### Creating an account by hand
 
 ```bash
 node -e 'import("./dist/lib/runtimes/claude-runtime.js").then(m => m.installClaudeRuntime()).then(s => console.log(s))'

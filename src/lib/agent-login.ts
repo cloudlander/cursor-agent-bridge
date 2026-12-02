@@ -6,6 +6,10 @@ import * as path from "node:path";
 import type { BridgeConfig } from "./config.js";
 import { applyAccountCliAuthEnv } from "./account-cli-auth.js";
 import {
+  isClaudeAccountDir,
+  isVerifiedClaudeAccountDir,
+} from "./claude-account-store.js";
+import {
   accountNameAvailabilityError,
   discoverAuthenticatedAccountDirs,
   registerAccountInBridge,
@@ -42,6 +46,8 @@ export type AgentAuthStatus = {
   /** True when the proxy can run the Cursor agent (API key or signed-in CLI config). */
   authenticated: boolean;
   viaApiKey: boolean;
+  /** A verified Claude Code account can run chats even with no Cursor login. */
+  hasClaudeAccount?: boolean;
   accounts: AgentAuthAccount[];
 };
 
@@ -110,12 +116,17 @@ export function resolveAgentAuthStatus(config: BridgeConfig): AgentAuthStatus {
     Boolean(readCachedToken(a.configDir)),
   );
   const hasProfile = accounts.some((a) => a.authenticated);
+  const hasClaudeAccount = accounts.some((a) =>
+    isVerifiedClaudeAccountDir(a.configDir),
+  );
 
   return {
     authenticated:
+      hasClaudeAccount ||
       Boolean(sharedToken) ||
       (hasProfile && hasCachedAccountToken),
     viaApiKey: false,
+    hasClaudeAccount,
     accounts,
   };
 }
@@ -327,7 +338,10 @@ export function startAgentLoginSession(
   }
 
   const explicitName = sanitizeAccountName(accountName ?? "");
-  if (!explicitName && discoverAuthenticatedAccountDirs().length > 0) {
+  if (
+    !explicitName &&
+    discoverAuthenticatedAccountDirs().some((d) => !isClaudeAccountDir(d))
+  ) {
     return Promise.resolve({
       ok: false,
       error:

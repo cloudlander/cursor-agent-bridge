@@ -558,6 +558,10 @@ npx cursor-api-proxy login account3
 
 When you start the proxy (`npx cursor-api-proxy`), it finds all accounts under that directory and adds them to the rotation pool.
 
+### Adding a Claude Code account
+
+In the dashboard, use **Add Claude Code** on the Agent accounts card. The form installs the Claude Code runtime on first use, verifies your credentials with one test message, then adds the account. See [docs/claude-provider.md](./docs/claude-provider.md).
+
 ### Disabling an account
 
 In the dashboard's Cursor account card, tick **Disabled** on an account to take it out of service without removing its login. A disabled account is hidden from the Chat account switcher and skipped by the `/v1` account pool. The last enabled account cannot be disabled. State is stored in `~/.cursor-api-proxy/disabled-accounts.json` (`POST /api/cursor-account/disabled` with `{ "configDir", "disabled" }`, unauthenticated like the rest of the dashboard).
