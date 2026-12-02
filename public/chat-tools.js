@@ -261,7 +261,7 @@
     ok: 'OK',
     unavailable: 'Unavailable',
     auth_required: 'Authentication Required',
-    disabled: 'Disabled',
+    disabled: 'Not approved',
     unknown: 'Unknown',
   };
 
@@ -276,8 +276,8 @@
     const sw = h('input', {
       type: 'checkbox',
       class: 'chat-tools-switch',
-      'aria-label': `${m.enabled ? 'Disable' : 'Enable'} ${m.name}`,
-      title: m.enabled ? 'Enabled: checked and available to the agent' : 'Disabled: not checked, not used by the agent',
+      'aria-label': `${m.enabled ? 'Revoke approval of' : 'Approve'} ${m.name}`,
+      title: m.enabled ? 'Approved: checked and available to the agent' : 'Not approved: not checked, not loaded by the agent',
     });
     sw.checked = m.enabled;
     sw.addEventListener('change', () => void setEnabled(m.name, sw.checked));
@@ -480,7 +480,7 @@
       ),
       state.error ? h('div', { class: 'chat-tools-error' }, state.error) : null,
       h('h3', { class: 'chat-tools-section' }, `MCP servers (${mcp.length})`),
-      h('p', { class: 'chat-tools-hint muted-text' }, 'Disabled servers are not checked and the agent does not load them.'),
+      h('p', { class: 'chat-tools-hint muted-text' }, 'Checked servers are approved and loaded by the agent. Unchecked servers are not approved, not checked and not loaded.'),
       mcpList,
       h(
         'div',

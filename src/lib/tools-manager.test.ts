@@ -31,6 +31,21 @@ describe("parseMcpListOutput", () => {
     expect(m.get("d")?.status).toBe("unavailable");
     expect(m.size).toBe(4);
   });
+
+  it("keeps the message from `Error: …` status lines", () => {
+    const m = parseMcpListOutput("a: Error: Connection failed\n");
+    expect(m.get("a")).toEqual({ status: "unavailable", detail: "Connection failed" });
+  });
+
+  it("flags servers the CLI has not approved", () => {
+    const m = parseMcpListOutput("a: not loaded (needs approval)\nWarning: something odd happened\n");
+    expect(m.get("a")).toEqual({
+      status: "unavailable",
+      detail: "Needs approval",
+      needsApproval: true,
+    });
+    expect(m.size).toBe(1);
+  });
 });
 
 describe("describeMcpServer", () => {

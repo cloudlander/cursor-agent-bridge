@@ -193,7 +193,7 @@ async function agentWorkspaceDirs(config: BridgeConfig): Promise<string[]> {
 // ───────────────────────── MCP status check ─────────────────────────
 
 type CheckState = {
-  statuses: Map<string, { status: McpHealth; detail?: string }>;
+  statuses: Map<string, ParsedStatus>;
   /** Auth-status tool per stdio server (null: has none), keyed by its launch command so edits re-probe. */
   authTools: Map<string, { sig: string; tool: string | null }>;
   checkedAt: number | null;
@@ -220,16 +220,21 @@ const STATUS_LABELS: Record<string, string> = {
   loading: "Still loading",
 };
 
+type ParsedStatus = { status: McpHealth; detail?: string; needsApproval?: boolean };
+
 /** Parse `agent mcp list` output: one `name: status` line per server. */
-export function parseMcpListOutput(
-  output: string,
-): Map<string, { status: McpHealth; detail?: string }> {
-  const out = new Map<string, { status: McpHealth; detail?: string }>();
+export function parseMcpListOutput(output: string): Map<string, ParsedStatus> {
+  const out = new Map<string, ParsedStatus>();
   for (const line of output.replace(ANSI_RE, "").split(/\r?\n/)) {
-    const m = /^(\S+):\s*([a-z_]+)\s*$/i.exec(line.trim());
+    const m = /^(\S+):\s*(.+?)\s*$/.exec(line.trim());
     if (!m) continue;
     const raw = m[2].toLowerCase();
-    if (raw === "ready") out.set(m[1], { status: "ok" });
+    if (/^not loaded \(needs approval\)$/.test(raw) || raw === "unapproved") {
+      out.set(m[1], { status: "unavailable", detail: STATUS_LABELS.unapproved, needsApproval: true });
+    } else if (/^error:\s*\S/.test(raw)) {
+      out.set(m[1], { status: "unavailable", detail: m[2].replace(/^error:\s*/i, "") });
+    } else if (!/^[a-z_]+$/.test(raw)) continue;
+    else if (raw === "ready") out.set(m[1], { status: "ok" });
     else if (raw === "disabled") out.set(m[1], { status: "disabled" });
     else if (raw === "requires_authentication") {
       out.set(m[1], { status: "auth_required", detail: "Authentication required" });
@@ -271,7 +276,7 @@ function runMcpList(config: BridgeConfig): Promise<string> {
  */
 async function applyAuthProbes(
   config: BridgeConfig,
-  statuses: Map<string, { status: McpHealth; detail?: string }>,
+  statuses: Map<string, ParsedStatus>,
 ): Promise<void> {
   const servers = configuredServers(config);
   await Promise.all(
@@ -300,6 +305,17 @@ async function applyAuthProbes(
   );
 }
 
+/** Approve servers one at a time (the CLI rewrites its approvals file on each call). Returns failures by name. */
+async function approveMcps(config: BridgeConfig, names: string[]): Promise<Map<string, string>> {
+  const failed = new Map<string, string>();
+  const dir = resolveMcpConfigDir(config);
+  for (const name of names) {
+    const { ok, output } = await runMcpEnable(config, name, dir);
+    if (!ok) failed.set(name, output.trim().slice(0, 200) || "mcp enable failed");
+  }
+  return failed;
+}
+
 /** Run one status check; concurrent callers share it. */
 export function refreshMcpStatus(config: BridgeConfig): Promise<void> {
   if (check.inflight) return check.inflight;
@@ -316,7 +332,18 @@ export function refreshMcpStatus(config: BridgeConfig): Promise<void> {
       if (configured.length && configured.every((n) => disabled.has(n))) {
         check.statuses = new Map();
       } else {
-        const parsed = parseMcpListOutput(await runMcpList(config));
+        let parsed = parseMcpListOutput(await runMcpList(config));
+        // A checked server is an approved one: approve whatever the CLI still asks approval for.
+        const pending = [...parsed]
+          .filter(([name, st]) => st.needsApproval && !disabled.has(name))
+          .map(([name]) => name);
+        if (pending.length) {
+          const failed = await approveMcps(config, pending);
+          if (failed.size < pending.length) parsed = parseMcpListOutput(await runMcpList(config));
+          for (const [name, msg] of failed) {
+            parsed.set(name, { status: "unavailable", detail: `Approval failed: ${msg}` });
+          }
+        }
         await applyAuthProbes(config, parsed);
         check.statuses = parsed;
       }
@@ -366,12 +393,13 @@ export function listMcpTools(config: BridgeConfig): McpToolInfo[] {
     const { transport, detail } = def
       ? describeMcpServer(def)
       : { transport: "stdio" as const, detail: "configured outside mcp.json" };
-    const enabled = !disabled.has(name);
     const cached = check.statuses.get(name);
+    // Checked means approved: a server the CLI itself reports disabled is not checked.
+    const enabled = !disabled.has(name) && cached?.status !== "disabled";
     let status: McpHealth = "unknown";
     let statusDetail: string | undefined;
     if (!enabled) status = "disabled";
-    else if (cached && cached.status !== "disabled") {
+    else if (cached) {
       status = cached.status;
       statusDetail = cached.detail;
     } else if (check.error) statusDetail = check.error;
@@ -441,8 +469,9 @@ export async function setMcpEnabled(
     }
   }
   check.statuses.delete(name);
-  if (enabled && config.approveMcps) {
-    await runMcpEnable(config, name, resolveMcpConfigDir(config));
+  if (enabled) {
+    const failed = await approveMcps(config, [name]);
+    if (failed.size) console.warn(`[cursor-api-proxy] MCP approve ${name}: ${failed.get(name)}`);
   }
   void refreshMcpStatus(config);
 }
