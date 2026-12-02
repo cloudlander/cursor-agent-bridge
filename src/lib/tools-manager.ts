@@ -383,6 +383,14 @@ function configuredServers(config: BridgeConfig): Record<string, RawMcpDef> {
   };
 }
 
+/** MCP server definitions the Tools view leaves enabled, by name. */
+export function readEnabledMcpServers(config: BridgeConfig): Record<string, RawMcpDef> {
+  const disabled = new Set(readDisabledMcps(config));
+  return Object.fromEntries(
+    Object.entries(configuredServers(config)).filter(([name]) => !disabled.has(name)),
+  );
+}
+
 export function listMcpTools(config: BridgeConfig): McpToolInfo[] {
   const disabled = new Set(readDisabledMcps(config));
   const servers = configuredServers(config);
@@ -566,6 +574,26 @@ export function listSkills(): SkillInfo[] {
     }
   }
   return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Skill folders shared with other agents: user and plugin skills, not Cursor's own built-ins. */
+export function listSharedSkillDirs(): Array<{ name: string; dir: string }> {
+  const out = new Map<string, string>();
+  for (const { dir: root, source } of skillsRoots()) {
+    if (source === "cursor") continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (out.has(ent.name) || !(ent.isDirectory() || ent.isSymbolicLink())) continue;
+      const dir = path.join(root, ent.name);
+      if (fs.existsSync(path.join(dir, "SKILL.md"))) out.set(ent.name, dir);
+    }
+  }
+  return [...out].map(([name, dir]) => ({ name, dir }));
 }
 
 function assertSkillName(name: string): void {

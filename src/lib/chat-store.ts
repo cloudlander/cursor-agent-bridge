@@ -1250,6 +1250,26 @@ export async function syncWebThreadFromChatRequest(
   });
 }
 
+/**
+ * The account a web thread last ran on, once it holds messages. A thread
+ * with no messages yet may still pick any account.
+ */
+export async function webThreadAccountWithHistory(
+  config: BridgeConfig,
+  threadId: string,
+  workspaceId?: string,
+): Promise<string | undefined> {
+  await ensureMigrated(config);
+  const id =
+    workspaceId && isWorkspaceId(workspaceId)
+      ? workspaceId
+      : findWorkspaceIdForThreadSync(config, threadId) ?? DEFAULT_WORKSPACE_ID;
+  const store = await readWorkspaceStore(config, id);
+  const thread = findWebThread(store, threadId);
+  if (!thread || !stableMessageCount(thread.messages ?? [])) return undefined;
+  return thread.accountConfigDir || undefined;
+}
+
 export async function deleteWebThread(
   config: BridgeConfig,
   id: string,

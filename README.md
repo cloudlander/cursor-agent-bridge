@@ -562,6 +562,8 @@ When you start the proxy (`npx cursor-api-proxy`), it finds all accounts under t
 
 In the dashboard, use **Add Claude Code** on the Agent accounts card. The form installs the Claude Code runtime on first use, verifies your credentials with one test message, then adds the account. See [docs/claude-provider.md](./docs/claude-provider.md).
 
+Use a Claude account from `/v1` by prefixing the model with `claude/` (for example `claude/sonnet`, `claude/opus-high`); `GET /v1/models` lists the ids. Plain model ids keep running on Cursor accounts. A Claude run also loads the workspace `AGENTS.md`, `alwaysApply` Cursor rules, Skills and enabled MCP servers.
+
 ### Disabling an account
 
 In the dashboard's Cursor account card, tick **Disabled** on an account to take it out of service without removing its login. A disabled account is hidden from the Chat account switcher and skipped by the `/v1` account pool. The last enabled account cannot be disabled. State is stored in `~/.cursor-api-proxy/disabled-accounts.json` (`POST /api/cursor-account/disabled` with `{ "configDir", "disabled" }`, unauthenticated like the rest of the dashboard).

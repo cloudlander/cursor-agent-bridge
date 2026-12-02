@@ -2897,7 +2897,10 @@ body.chat-right-panel-dragging * {
   max-width: min(420px, 42vw);
 }
 .chat-account-visible {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   width: 100%;
   font-size: 11px;
   line-height: 1.4;
@@ -2910,6 +2913,8 @@ body.chat-right-panel-dragging * {
   border-radius: 6px;
   background: var(--bg);
 }
+.chat-provider-icon { display: inline-flex; flex: none; align-items: center; }
+.chat-model-options { display: contents; }
 .chat-account-wrap.multi-account .chat-account-visible {
   padding-left: 28px;
   padding-right: 28px;

@@ -1,7 +1,11 @@
 import * as path from "node:path";
 
 import { AcpConnection, type AcpAvailableModel } from "./acp-connection.js";
-import { acpSessionModelState } from "./acp-model.js";
+import {
+  acpSessionChoices,
+  acpSessionModelState,
+  type AcpSessionChoice,
+} from "./acp-model.js";
 import { matchCliModelToAcpCatalog } from "./acp-model-match.js";
 import { providerForConfigDir } from "./providers/registry.js";
 import type { BridgeConfig } from "./config.js";
@@ -46,6 +50,15 @@ export async function fetchAcpAvailableModels(
   workspaceDir: string,
   configDir?: string,
 ): Promise<AcpAvailableModel[]> {
+  return (await fetchAcpSessionCatalog(config, workspaceDir, configDir)).models;
+}
+
+/** The model catalog and the effort/fast selects one `session/new` reports. */
+export async function fetchAcpSessionCatalog(
+  config: BridgeConfig,
+  workspaceDir: string,
+  configDir?: string,
+): Promise<{ models: AcpAvailableModel[]; choices: AcpSessionChoice[] }> {
   const provider = providerForConfigDir(configDir);
   const runConfig = configDir ? provider.openRunConfig(configDir) : undefined;
   try {
@@ -69,7 +82,10 @@ export async function fetchAcpAvailableModels(
         await connection.authenticate(launch.authMethodId);
       }
       const session = await connection.newSession(workspaceDir, []);
-      return acpSessionModelState(session)?.models?.availableModels ?? [];
+      return {
+        models: acpSessionModelState(session)?.models?.availableModels ?? [],
+        choices: acpSessionChoices(session),
+      };
     } finally {
       await connection.close().catch(() => undefined);
     }

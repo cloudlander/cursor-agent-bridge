@@ -8,6 +8,8 @@ import * as readline from "node:readline";
 import { spawn } from "node:child_process";
 import { debuglog } from "node:util";
 
+import { isAcpServerStatusChunk, type AcpMcpServer } from "./acp-connection.js";
+
 import {
   permissionOption,
   type AcpPermissionParams,
@@ -86,6 +88,8 @@ export type AcpRunOptions = AcpModelOptions & {
   authMethodId?: string;
   /** Selected with `session/set_mode` after `session/new` when set. */
   sessionModeId?: string;
+  /** Passed to `session/new` (default none: the agent loads its own MCP config). */
+  mcpServers?: readonly AcpMcpServer[];
   /** When true, log every raw JSON-RPC line from ACP stdout (very verbose). */
   rawDebug?: boolean;
   /** When aborted, the ACP child is killed (same as CLI path). */
@@ -194,7 +198,11 @@ function handleAcpNotification(
     const text = extractAcpUpdateText(content);
     const sessionUpdate = update?.sessionUpdate;
     if (sessionUpdate === "agent_message_chunk" && text) {
-      opts.onAgentTextChunk?.(text);
+      if (isAcpServerStatusChunk(update)) {
+        debugAcp("MCP server status: %s", text.trim());
+      } else {
+        opts.onAgentTextChunk?.(text);
+      }
     } else if (sessionUpdate === "agent_thought_chunk" && text) {
       opts.onAgentThoughtChunk?.(text);
     } else if (
@@ -552,7 +560,7 @@ export function runAcpSync(
           child.stdin,
           nextId,
           "session/new",
-          { cwd: opts.cwd, mcpServers: [] },
+          { cwd: opts.cwd, mcpServers: opts.mcpServers ?? [] },
           pending,
           requestTimeoutMs,
         )) as ({ sessionId?: string } & AcpSessionModelState) | undefined;
@@ -752,7 +760,7 @@ export function runAcpStream(
           child.stdin,
           nextId,
           "session/new",
-          { cwd: opts.cwd, mcpServers: [] },
+          { cwd: opts.cwd, mcpServers: opts.mcpServers ?? [] },
           pending,
           requestTimeoutMs,
         )) as ({ sessionId?: string } & AcpSessionModelState) | undefined;

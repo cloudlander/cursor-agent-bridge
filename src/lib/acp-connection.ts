@@ -16,9 +16,26 @@ import { DETACH_CHILDREN, killProcessTree } from "./process-tree-kill.js";
 
 const debugAcp = debuglog("cursor-api-proxy:acp");
 
+/**
+ * Claude Code reports MCP servers that failed to start as an assistant text
+ * chunk tagged `_meta.claudeCode.kind = "mcpServerStatus"`. It is a status
+ * line for the operator, not part of the answer.
+ */
+export function isAcpServerStatusChunk(update: unknown): boolean {
+  const meta = (update as { _meta?: { claudeCode?: { kind?: unknown } } } | undefined)
+    ?._meta;
+  return meta?.claudeCode?.kind === "mcpServerStatus";
+}
+
 export type AcpMcpServer =
   | {
       type: "http";
+      name: string;
+      url: string;
+      headers?: Array<{ name: string; value: string }>;
+    }
+  | {
+      type: "sse";
       name: string;
       url: string;
       headers?: Array<{ name: string; value: string }>;
@@ -391,6 +408,10 @@ export class AcpConnection {
       const type = update.sessionUpdate;
       const text = extractAcpContentText(update.content);
       if (type === "agent_message_chunk" && text) {
+        if (isAcpServerStatusChunk(update)) {
+          debugAcp("MCP server status: %s", text.trim());
+          return;
+        }
         this.#opts.onAgentTextChunk?.(text);
       } else if (type === "agent_thought_chunk" && text) {
         this.#opts.onAgentThoughtChunk?.(text);

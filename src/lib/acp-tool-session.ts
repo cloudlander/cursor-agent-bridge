@@ -1,4 +1,5 @@
 import {
+  type AcpMcpServer,
   AcpConnection,
   resolvePermissionOption,
   type AcpConnectionOptions,
@@ -44,6 +45,8 @@ export type AcpToolSessionOptions = {
   skipAuthenticate?: boolean;
   authMethodId?: string;
   sessionModeId?: string;
+  /** Extra MCP servers for `session/new`, ahead of the client-tool bridge. */
+  mcpServers?: readonly AcpMcpServer[];
   rawDebug?: boolean;
   signal?: AbortSignal;
   modelCandidates?: string[];
@@ -132,6 +135,7 @@ export class AcpToolSession {
         await this.#connection.authenticate(this.#opts.authMethodId || undefined);
       }
       const session = await this.#connection.newSession(this.#opts.cwd, [
+        ...(this.#opts.mcpServers ?? []),
         this.bridge.mcpServer,
       ]);
       this.#sessionId = session.sessionId;

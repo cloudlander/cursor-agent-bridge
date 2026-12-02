@@ -29,7 +29,7 @@ A failed account verification keeps the installed runtime.
 - There is **no `models` field**. Models come as a `configOptions` select with `id: "model"`, `category: "model"`. Its values (`default`, `opus`, `sonnet`, `haiku`, …) are what `session/set_config_option` takes. `acpSessionModelState()` turns that select into the same catalog Cursor sends, so model matching is shared.
 - Other selects: `effort` (`default|low|medium|high|xhigh|max`), `fast` (`off|on`), `ultracode` (`off|on`), and `mode`.
 - `modes.availableModes`: `default` (Manual), `acceptEdits`, `plan`, `auto`, `bypassPermissions`. The adapter starts in **`auto`**, so the bridge always sets the mode explicitly with `session/set_mode`.
-- Each requested MCP server reports its status as an `agent_message_chunk` with `_meta.claudeCode.kind: "mcpServerStatus"`. A server that fails to start therefore shows up as text in the reply.
+- Each requested MCP server reports its status as an `agent_message_chunk` with `_meta.claudeCode.kind: "mcpServerStatus"`. The bridge drops these chunks from the reply (`isAcpServerStatusChunk`) and logs them under `NODE_DEBUG=cursor-api-proxy:acp`, so a server that fails to start does not pollute the answer.
 
 **Errors**
 - A bad credential produces the text chunk `Invalid API key · Fix external API key`. `session/prompt` then fails with JSON-RPC `-32000 Authentication required`.
@@ -98,5 +98,20 @@ Restart the bridge, or add any account from the dashboard so the pool is rescann
 
 ## Routing
 
-- `/v1/*` rotates **Cursor accounts only** (`getNextAccountConfigDir("cursor")`). Model-based routing to Claude is planned.
-- Web chat runs the account picked in the switcher. `GET /api/agent/models?configDir=<claude account>` returns the Claude catalog with `provider: "claude"` and `modes: ["agent", "plan"]`.
+- **Web chat** runs the account picked in the switcher. `GET /api/agent/models?configDir=<account>` returns `provider`, the model list, and `capabilities: { modes, options }`. For Claude, `modes` is `["agent", "plan"]` and `options` are the `effort` and `fast` selects the session reported (the `default` entry is dropped). The Chat page builds the mode list and one select per option from this response, so nothing about Claude is hard-coded in the UI.
+- **Effort and fast ride on the model id.** The Chat page stores `sonnet-high-fast` as the thread model; the ACP layer splits the suffixes and applies them as `session/set_config_option` (same decision Cursor model ids use). `resolveClaudeModel` keeps the suffixed id instead of falling back. Effort/fast selects are shown for the account, not per model, so a model without effort (for example Haiku) fails at run time with the adapter's message.
+- **A chat is bound to its provider.** Once a thread has messages, the account switcher disables accounts of the other provider (start a new chat to switch). `POST /api/agent/chat` also answers `409 provider_locked` when a stale client sends a thread's history to an account of the other provider.
+- **`/v1/*`** rotates Cursor accounts unless the model id starts with `claude/`. `claude/sonnet`, `claude/opus-high`, `claude/default` run on a Claude account (`getNextAccountConfigDir("claude")`); `reasoning_effort` becomes the effort suffix. Anthropic-style names such as `claude-opus-4-6` still mean the Cursor model. An id the Claude catalog lacks returns `400 model_not_found` (no silent fallback), `x-cursor-mode: ask` returns `400 unsupported_mode`, and a missing Claude account returns `400 no_claude_account`. `GET /v1/models` lists `claude/<id>` rows (owned by `anthropic`) after the Cursor rows when a Claude account exists. All four `/v1` handlers (chat completions, responses, completions, Anthropic messages) share this routing (`v1-model-route.ts`).
+
+## Context loaded into a Claude run
+
+Claude reads none of Cursor's config, so a real run (not the model-catalog probe) gets the context through its private `CLAUDE_CONFIG_DIR` and `session/new` (`claude-run-context.ts`, `mcp-acp-bridge.ts`). Nothing is written into the user's workspace.
+
+| What | How |
+|------|-----|
+| Workspace `AGENTS.md` and `alwaysApply` rules in `.cursor/rules/*.mdc` | Written into the run's `CLAUDE.md` (the account template's `CLAUDE.md` stays first). Capped at 128 KB |
+| Skills | Each folder in `~/.cursor/skills` (user and plugin skills; not Cursor's built-in `skills-cursor`) is symlinked into the run's `skills/` |
+| MCP servers | Every server from `mcp.json` that the Tools view has not disabled, converted to ACP (`stdio`, `http`, `sse`; `${env:NAME}` and `${workspaceFolder}` are expanded) and passed in `session/new`. The client-tool bridge server is added after them |
+| Chat-only runs | The run's `settings.json` gets `permissions.deny` for `Bash`, `Edit`, `MultiEdit`, `Write`, `NotebookEdit` |
+
+Limits: MCP servers that need Cursor-managed OAuth are passed but will not authenticate for Claude; the Tools page status still comes from the Cursor CLI. Claude's other permission modes (`acceptEdits`, `bypassPermissions`) are not exposed, because `agent` with `CURSOR_BRIDGE_FORCE` already approves every request.

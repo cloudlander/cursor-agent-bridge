@@ -64,6 +64,7 @@ function acpInvocation(
     model,
     accountDir: configDir,
     runConfigDir,
+    loadContext: true,
   });
   return { ...launch, model };
 }
@@ -159,6 +160,7 @@ export function runAgentSync(
         skipAuthenticate: invocation.skipAuthenticate,
         authMethodId: invocation.authMethodId,
         sessionModeId: invocation.sessionModeId,
+        mcpServers: invocation.mcpServers,
         rawDebug: config.acpRawDebug,
         autoApprovePermissions: config.force,
         signal,
@@ -239,6 +241,7 @@ export function runAgentStream(
           skipAuthenticate: invocation.skipAuthenticate,
           authMethodId: invocation.authMethodId,
           sessionModeId: invocation.sessionModeId,
+        mcpServers: invocation.mcpServers,
           rawDebug: config.acpRawDebug,
           autoApprovePermissions: config.force,
           signal,
@@ -321,6 +324,7 @@ export async function startAgentToolSession(opts: {
     skipAuthenticate: invocation.skipAuthenticate,
     authMethodId: invocation.authMethodId,
     sessionModeId: invocation.sessionModeId,
+        mcpServers: invocation.mcpServers,
     rawDebug: opts.config.acpRawDebug,
     signal: opts.signal,
     modelCandidates: [

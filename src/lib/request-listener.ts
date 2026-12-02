@@ -157,7 +157,7 @@ export function createRequestListener(
       }
 
       if (req.method === "GET" && pathname === "/v1/models") {
-        await handleModels(res, { config, modelCacheRef });
+        await handleModels(res, { config, modelCacheRef, includeClaude: true });
         return;
       }
 

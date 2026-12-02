@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as http from "node:http";
 
 import type { BridgeConfig } from "../config.js";
@@ -37,7 +38,13 @@ import {
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveRequestMode } from "../resolve-mode.js";
-import { providerForConfigDir } from "../providers/registry.js";
+import { resolveClaudeModel } from "../claude-model.js";
+import {
+  getProvider,
+  providerForConfigDir,
+  providerIdForConfigDir,
+} from "../providers/registry.js";
+import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
 import { UnsupportedModeError } from "../providers/types.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
 import { buildBridgeContextPreamble, BRIDGE_AGENT_PROMPT_SEPARATOR } from "../bridge-context-preamble.js";
@@ -70,6 +77,7 @@ import {
 import {
   recordApiSession,
   syncWebThreadFromChatRequest,
+  webThreadAccountWithHistory,
   type WebThreadSyncMessage,
 } from "../chat-store.js";
 import {
@@ -498,25 +506,45 @@ export async function handleChatCompletions(
     }
   }
 
+  // `/v1` rotates Cursor accounts unless the model id is `claude/<id>`; web chat
+  // picks its account explicitly.
+  const route = webChatAccountConfigDir
+    ? undefined
+    : routeV1Model(typeof body.model === "string" ? body.model : undefined);
+  if (route && !route.ok) {
+    json(res, route.status, {
+      error: {
+        message: route.message,
+        code: route.code,
+        type: "invalid_request_error",
+      },
+    });
+    return;
+  }
+  const claudeRoute = route?.ok && route.provider === "claude" ? route : undefined;
   const selectConfigDir = (): string | undefined => {
+    if (claudeRoute) return getNextAccountConfigDir("claude");
     if (pathname === "/api/agent/chat") {
       return webChatAccountConfigDir ?? getNextAccountConfigDir();
     }
     return getNextAccountConfigDir();
   };
-  // `/v1` rotates Cursor accounts only; a Claude account is picked explicitly in web chat.
-  const accountProvider = providerForConfigDir(webChatAccountConfigDir);
+  const accountProvider = claudeRoute
+    ? getProvider("claude")
+    : providerForConfigDir(webChatAccountConfigDir);
 
-  const requested = normalizeModelId(body.model);
+  const requested = claudeRoute
+    ? claudeRoute.model
+    : normalizeModelId(body.model);
   const model = resolveModel(requested, lastRequestedModelRef, config);
   const models = await getCachedCursorModels(
     config,
     modelCacheRef,
-    webChatAccountConfigDir,
+    webChatAccountConfigDir ?? claudeRoute?.catalogConfigDir,
   );
   let decision;
   try {
-    decision = resolveModelForExecution({
+    decision = (accountProvider.id === "claude" ? resolveClaudeModel : resolveModelForExecution)({
       requested: model,
       defaultModel: config.defaultModel,
       availableCursorIds: models.map((m) => m.id),
@@ -528,6 +556,17 @@ export async function handleChatCompletions(
       error: {
         message: error.message,
         code: error.code,
+        type: "invalid_request_error",
+      },
+    });
+    return;
+  }
+  const rejected = route && claudeModelRejection(route, decision);
+  if (rejected) {
+    json(res, rejected.status, {
+      error: {
+        message: rejected.message,
+        code: rejected.code,
         type: "invalid_request_error",
       },
     });
@@ -695,6 +734,33 @@ export async function handleChatCompletions(
     const error = new UnsupportedModeError(accountProvider.label, mode);
     json(res, 400, { error: { message: error.message, code: error.code } });
     return;
+  }
+
+  if (
+    pathname === "/api/agent/chat" &&
+    webChatAccountConfigDir &&
+    typeof body.threadId === "string" &&
+    body.threadId.trim()
+  ) {
+    const prior = await webThreadAccountWithHistory(
+      config,
+      body.threadId.trim(),
+      typeof body.workspaceId === "string" ? body.workspaceId : undefined,
+    ).catch(() => undefined);
+    if (
+      prior &&
+      fs.existsSync(prior) &&
+      providerIdForConfigDir(prior) !== accountProvider.id
+    ) {
+      json(res, 409, {
+        error: {
+          message: `This chat already ran on ${providerForConfigDir(prior).label}; start a new chat to use ${accountProvider.label}`,
+          code: "provider_locked",
+          type: "invalid_request_error",
+        },
+      });
+      return;
+    }
   }
 
   const effectiveChatOnly =

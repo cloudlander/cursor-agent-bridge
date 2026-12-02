@@ -1,3 +1,4 @@
+import type { AcpMcpServer } from "../acp-connection.js";
 import type { BridgeConfig } from "../config.js";
 import type { CursorExecutionMode } from "../execution-mode.js";
 import type { RunConfigDir } from "../run-config-dir.js";
@@ -14,6 +15,8 @@ export type AcpLaunch = {
   authMethodId: string;
   /** Mode to select with `session/set_mode` after `session/new`; unset keeps the agent's. */
   sessionModeId?: string;
+  /** MCP servers to hand `session/new`; unset when the agent loads its own config. */
+  mcpServers?: AcpMcpServer[];
 };
 
 export type AcpLaunchRequest = {
@@ -25,6 +28,8 @@ export type AcpLaunchRequest = {
   model?: string;
   accountDir?: string;
   runConfigDir?: string;
+  /** A real run (not a model-catalog probe): also load workspace instructions, Skills and MCP. */
+  loadContext?: boolean;
 };
 
 export interface AgentProvider {

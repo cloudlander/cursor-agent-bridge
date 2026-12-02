@@ -34,6 +34,7 @@ export type AcpCatalogModel = { modelId: string; name: string };
 
 export type AcpConfigOption = {
   id: string;
+  name?: string;
   category?: string;
   currentValue?: string;
   options?: Array<{ value?: string; name?: string }>;
@@ -79,6 +80,43 @@ export function acpSessionModelState(
       availableModels,
     },
   };
+}
+
+/** A session select the UI offers next to the model; the bridge applies it as a model-id suffix. */
+export type AcpSessionChoice = {
+  id: "effort" | "fast";
+  label: string;
+  values: Array<{ value: string; label: string }>;
+  current?: string;
+};
+
+/**
+ * The effort and fast selects from `session/new`. They are the only ones the
+ * model id can carry (`sonnet-high-fast`); `default` means "no suffix".
+ */
+export function acpSessionChoices(
+  session: AcpSessionModelState | undefined,
+): AcpSessionChoice[] {
+  const choices: AcpSessionChoice[] = [];
+  for (const id of ["effort", "fast"] as const) {
+    const option = session?.configOptions?.find((item) => item.id === id);
+    const values = (option?.options ?? [])
+      .filter((item) => item.value != null && String(item.value) !== "default")
+      .map((item) => ({
+        value: String(item.value),
+        label: item.name?.trim() || String(item.value),
+      }));
+    if (!option || !values.length) continue;
+    choices.push({
+      id,
+      label: option.name?.trim() || (id === "fast" ? "Fast" : "Effort"),
+      values,
+      ...(option.currentValue != null
+        ? { current: String(option.currentValue) }
+        : {}),
+    });
+  }
+  return choices;
 }
 
 export type AcpModelOptions = {

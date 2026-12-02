@@ -5,6 +5,7 @@ import {
   readClaudeSecrets,
 } from "../claude-account-store.js";
 import type { CursorExecutionMode } from "../execution-mode.js";
+import { materializeClaudeContext } from "../claude-run-context.js";
 import { createClaudeRunConfigDir } from "../run-config-dir.js";
 import { claudeAcpCommand } from "../runtimes/claude-runtime.js";
 import {
@@ -54,6 +55,15 @@ export const claudeProvider: AgentProvider = {
       CLAUDE_CONFIG_DIR:
         req.runConfigDir ?? path.join(req.accountDir, CLAUDE_HOME_DIR),
     };
+    const context =
+      req.loadContext && req.runConfigDir
+        ? materializeClaudeContext({
+            config: req.config,
+            workspaceDir: req.workspaceDir,
+            runConfigDir: req.runConfigDir,
+            effectiveChatOnly: req.effectiveChatOnly,
+          })
+        : undefined;
     return {
       command,
       args,
@@ -61,6 +71,7 @@ export const claudeProvider: AgentProvider = {
       skipAuthenticate: true,
       authMethodId: "",
       sessionModeId,
+      ...(context ? { mcpServers: context.mcpServers } : {}),
     };
   },
 };

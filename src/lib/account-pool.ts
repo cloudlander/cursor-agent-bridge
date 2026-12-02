@@ -143,6 +143,17 @@ export class AccountPool {
     }));
   }
 
+  /** Enabled account dirs of `provider`, in pool order. */
+  public getConfigDirs(provider: AgentProviderId): string[] {
+    return this.accounts
+      .filter(
+        (a) =>
+          !isAccountDisabled(a.configDir) &&
+          providerIdForConfigDir(a.configDir) === provider,
+      )
+      .map((a) => a.configDir);
+  }
+
   public getConfigDirsCount(): number {
     return this.accounts.length;
   }
@@ -160,6 +171,10 @@ export function getNextAccountConfigDir(
 ): string | undefined {
   if (!globalPool) return undefined;
   return globalPool.getNextConfigDir(provider);
+}
+
+export function listAccountConfigDirs(provider: AgentProviderId): string[] {
+  return globalPool?.getConfigDirs(provider) ?? [];
 }
 
 export function reportRequestStart(configDir?: string): void {

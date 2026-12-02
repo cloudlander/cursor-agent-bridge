@@ -133,6 +133,31 @@ describe("claude provider", () => {
     }
   });
 
+  it("loads workspace context into the run dir only for real runs", () => {
+    process.env.CURSOR_BRIDGE_CLAUDE_RUNTIME_DIR = fakeRuntime();
+    const account = claudeAccount();
+    const ws = tmp("ws-");
+    fs.writeFileSync(path.join(ws, "AGENTS.md"), "Be brief.\n");
+    const run = claudeProvider.openRunConfig(account);
+    try {
+      const req = {
+        config: testBridgeConfig(),
+        workspaceDir: ws,
+        effectiveChatOnly: false,
+        mode: "agent" as const,
+        accountDir: account,
+        runConfigDir: run.dir,
+      };
+      expect(claudeProvider.acpLaunch(req).mcpServers).toBeUndefined();
+      expect(fs.existsSync(path.join(run.dir, "CLAUDE.md"))).toBe(false);
+      const launch = claudeProvider.acpLaunch({ ...req, loadContext: true });
+      expect(Array.isArray(launch.mcpServers)).toBe(true);
+      expect(fs.readFileSync(path.join(run.dir, "CLAUDE.md"), "utf8")).toContain("Be brief.");
+    } finally {
+      run.dispose();
+    }
+  });
+
   it("fails clearly when the runtime is not installed", () => {
     process.env.CURSOR_BRIDGE_CLAUDE_RUNTIME_DIR = tmp("empty-runtime-");
     expect(() =>
@@ -175,5 +200,13 @@ describe("account pool by provider", () => {
     expect(pool.getNextConfigDir()).toBe(cursor);
     expect(pool.getNextConfigDir("claude")).toBe(claude);
     expect(new AccountPool([claude]).getNextConfigDir()).toBeUndefined();
+  });
+
+  it("lists enabled account dirs of one provider", () => {
+    const cursor = tmp();
+    const claude = claudeAccount();
+    const pool = new AccountPool([cursor, claude]);
+    expect(pool.getConfigDirs("claude")).toEqual([claude]);
+    expect(pool.getConfigDirs("cursor")).toEqual([cursor]);
   });
 });
