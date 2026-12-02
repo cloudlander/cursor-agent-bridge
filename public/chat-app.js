@@ -108,6 +108,8 @@
   const state = {
     config: null,
     models: [],
+    /** Modes the selected account's agent supports (from /api/agent/models). */
+    modelModes: null,
     /** Cursor account rows from GET /api/cursor-account */
     accounts: [],
     accountSnapshotAt: null,
@@ -3469,8 +3471,29 @@
 
   function accountOptionLabel(acc) {
     const who = acc.email || acc.displayName || acc.name || 'account';
+    if (acc.provider === 'claude') return `✳ ${who} (Claude Code)`;
     const use = accountUsageLabel(acc);
     return `${who} (${use})`;
+  }
+
+  /** Mode for this thread, limited to what the selected account's agent runs. */
+  function effectiveThreadMode(thread) {
+    const mode = thread?.mode || state.config?.mode || 'agent';
+    const allowed = state.modelModes;
+    if (!Array.isArray(allowed) || !allowed.length || allowed.includes(mode)) return mode;
+    return allowed[0];
+  }
+
+  function renderModeOptions() {
+    const modeSel = $('chat-mode');
+    if (!modeSel) return;
+    const allowed = state.modelModes;
+    for (const opt of modeSel.options) {
+      const ok = !Array.isArray(allowed) || allowed.includes(opt.value);
+      opt.hidden = !ok;
+      opt.disabled = !ok;
+    }
+    modeSel.value = effectiveThreadMode(activeThread());
   }
 
   function selectedAccountRow() {
@@ -3581,8 +3604,7 @@
     const titleEl = $('chat-title');
     if (titleEl) titleEl.textContent = thread ? threadTitle(thread) : 'New chat';
 
-    const modeSel = $('chat-mode');
-    if (modeSel) modeSel.value = thread?.mode || state.config?.mode || 'agent';
+    renderModeOptions();
     renderAccountOptions();
     renderModelOptions();
     renderComposerState();
@@ -3794,7 +3816,9 @@
 
     if (!dir) {
       state.models = [];
+      state.modelModes = null;
       renderModelOptions();
+      renderModeOptions();
       return;
     }
     if (showProgress) {
@@ -3809,9 +3833,11 @@
       const data = await r.json();
       if (seq !== state.modelsLoadSeq) return;
       state.models = (data.data || []).filter(m => m && m.id);
+      state.modelModes = Array.isArray(data.modes) ? data.modes : null;
     } catch {
       if (seq !== state.modelsLoadSeq) return;
       state.models = [];
+      state.modelModes = null;
     } finally {
       if (seq === state.modelsLoadSeq) {
         if (state.modelsLoadProgressTimer) {
@@ -3820,6 +3846,7 @@
         }
         if (showProgress) setAccountSwitchLoading(false);
         renderModelOptions();
+        renderModeOptions();
       }
     }
   }
@@ -3920,7 +3947,7 @@
       threadId: thread.id,
       workspaceId: thread.workspaceId || state.currentWorkspaceId || 'default',
       model: thread.model || cfg.defaultModel,
-      mode: thread.mode || cfg.mode || 'agent',
+      mode: effectiveThreadMode(thread),
       stream: true,
       messages: thread.messages
         .filter(m => !m.streaming && !m.error && messageHasPayload(m))

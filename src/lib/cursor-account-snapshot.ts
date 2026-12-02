@@ -12,6 +12,8 @@ import {
   type StripeProfile,
   type UsageData,
 } from "./cursor-account-api.js";
+import { readClaudeAccount } from "./claude-account-store.js";
+import type { AgentProviderId } from "./providers/types.js";
 import { readAccessTokenForAuth } from "./token-cache.js";
 
 export type UsagePoolSummary = {
@@ -34,6 +36,8 @@ export type AccountUsageSummary = {
 export type CursorAccountDashboardEntry = {
   name: string;
   configDir: string;
+  /** Agent behind this account; the UI shows its icon and capabilities. */
+  provider: AgentProviderId;
   email?: string;
   displayName?: string;
   authenticated: boolean;
@@ -190,9 +194,35 @@ function subscriptionBlock(
   };
 }
 
+const CLAUDE_PROFILE_LABELS: Record<string, string> = {
+  direct: "Anthropic API key",
+  subscription: "Claude subscription token",
+  gateway: "API gateway",
+  bedrock: "Amazon Bedrock",
+  vertex: "Google Vertex AI",
+};
+
+/** Claude accounts have no remote usage API; usage comes from local request logs later. */
+function claudeAccountEntry(configDir: string): CursorAccountDashboardEntry | undefined {
+  const record = readClaudeAccount(configDir);
+  if (!record) return undefined;
+  return {
+    name: path.basename(configDir),
+    configDir,
+    provider: "claude",
+    displayName: record.label,
+    authenticated: Boolean(record.verifiedAt),
+    tokenAvailable: Boolean(record.verifiedAt),
+    planDescription: `Claude Code · ${CLAUDE_PROFILE_LABELS[record.profile] ?? record.profile}`,
+    ...(record.verifiedAt ? {} : { error: "Claude Code account is not verified" }),
+  };
+}
+
 async function fetchOneAccount(
   configDir: string,
 ): Promise<CursorAccountDashboardEntry> {
+  const claude = claudeAccountEntry(configDir);
+  if (claude) return claude;
   const name = path.basename(configDir);
   const auth = readCursorCliAuth(configDir);
   const token = resolveTokenForConfigDir(configDir);
@@ -200,6 +230,7 @@ async function fetchOneAccount(
   const entry: CursorAccountDashboardEntry = {
     name,
     configDir,
+    provider: "cursor",
     email: auth.email,
     displayName: auth.displayName,
     authenticated: auth.authenticated,
@@ -257,6 +288,7 @@ export async function fetchCursorAccountSnapshot(
           {
             name: "(none)",
             configDir: "",
+            provider: "cursor",
             authenticated: false,
             tokenAvailable: false,
             error:

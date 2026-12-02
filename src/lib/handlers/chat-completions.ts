@@ -37,6 +37,8 @@ import {
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveRequestMode } from "../resolve-mode.js";
+import { providerForConfigDir } from "../providers/registry.js";
+import { UnsupportedModeError } from "../providers/types.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
 import { buildBridgeContextPreamble, BRIDGE_AGENT_PROMPT_SEPARATOR } from "../bridge-context-preamble.js";
 import { sanitizeMessages } from "../sanitize.js";
@@ -502,6 +504,8 @@ export async function handleChatCompletions(
     }
     return getNextAccountConfigDir();
   };
+  // `/v1` rotates Cursor accounts only; a Claude account is picked explicitly in web chat.
+  const accountProvider = providerForConfigDir(webChatAccountConfigDir);
 
   const requested = normalizeModelId(body.model);
   const model = resolveModel(requested, lastRequestedModelRef, config);
@@ -530,7 +534,9 @@ export async function handleChatCompletions(
     return;
   }
   const cursorModel = decision.final;
-  rememberResolvedModel(cursorModel, lastRequestedModelRef);
+  if (accountProvider.id === "cursor") {
+    rememberResolvedModel(cursorModel, lastRequestedModelRef);
+  }
   logModelResolution(config.verbose, decision);
   // When request is "default", use defaultModel for response display (dashboard) if set; else echo "default"
   const displayModel =
@@ -683,6 +689,11 @@ export async function handleChatCompletions(
   } catch (e) {
     const msg = e instanceof Error ? e.message : "Invalid mode";
     json(res, 400, { error: { message: msg, code: "invalid_mode" } });
+    return;
+  }
+  if (!accountProvider.modes.includes(mode)) {
+    const error = new UnsupportedModeError(accountProvider.label, mode);
+    json(res, 400, { error: { message: error.message, code: error.code } });
     return;
   }
 

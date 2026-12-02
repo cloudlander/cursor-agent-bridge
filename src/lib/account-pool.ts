@@ -1,4 +1,6 @@
 import { isAccountDisabled } from "./account-disabled.js";
+import { providerIdForConfigDir } from "./providers/registry.js";
+import type { AgentProviderId } from "./providers/types.js";
 
 type AccountStatus = {
   configDir: string;
@@ -43,10 +45,15 @@ export class AccountPool {
 
   /**
    * Get the least busy account using a combination of active requests and round-robin.
-   * Ignores accounts that are currently rate limited.
+   * Ignores accounts that are currently rate limited. Only accounts of
+   * `provider` qualify: a Cursor model id must never land on a Claude account.
    */
-  public getNextConfigDir(): string | undefined {
-    const enabled = this.accounts.filter((a) => !isAccountDisabled(a.configDir));
+  public getNextConfigDir(provider: AgentProviderId = "cursor"): string | undefined {
+    const enabled = this.accounts.filter(
+      (a) =>
+        !isAccountDisabled(a.configDir) &&
+        providerIdForConfigDir(a.configDir) === provider,
+    );
     if (enabled.length === 0) {
       return undefined;
     }
@@ -148,9 +155,11 @@ export function initAccountPool(configDirs: string[]) {
   globalPool = new AccountPool(configDirs);
 }
 
-export function getNextAccountConfigDir(): string | undefined {
+export function getNextAccountConfigDir(
+  provider: AgentProviderId = "cursor",
+): string | undefined {
   if (!globalPool) return undefined;
-  return globalPool.getNextConfigDir();
+  return globalPool.getNextConfigDir(provider);
 }
 
 export function reportRequestStart(configDir?: string): void {

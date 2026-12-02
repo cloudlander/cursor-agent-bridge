@@ -6,6 +6,7 @@ import {
   resolveAllowedAccountConfigDir,
 } from "../account-config-dir.js";
 import {
+  fetchAcpAvailableModels,
   filterCliModelsForAcpCatalog,
   getCachedAcpAvailableModels,
   type AcpModelCacheRef,
@@ -15,6 +16,7 @@ import type { CursorCliModel } from "../cursor-cli.js";
 import { listCursorCliModels } from "../cursor-cli.js";
 import { json } from "../http.js";
 import { getAnthropicModelAliases } from "../model-map.js";
+import { providerForConfigDir } from "../providers/registry.js";
 
 const MODEL_CACHE_TTL_MS = 5 * 60_000;
 
@@ -70,11 +72,7 @@ export async function getCachedCursorModels(
   const now = Date.now();
   if (!bucket.current || now - bucket.current.at > MODEL_CACHE_TTL_MS) {
     if (!bucket.inflight) {
-      bucket.inflight = listCursorCliModels({
-        agentBin: config.agentBin,
-        timeoutMs: 60_000,
-        configDir: configDir ? path.resolve(configDir) : undefined,
-      }).then(
+      bucket.inflight = listAccountModels(config, configDir).then(
         (models) => {
           if (models.length > 0) {
             bucket.current = { at: Date.now(), models };
@@ -91,6 +89,23 @@ export async function getCachedCursorModels(
     await bucket.inflight;
   }
   return bucket.current?.models ?? [];
+}
+
+/** Cursor lists with `agent --list-models`; Claude Code from its ACP session catalog. */
+function listAccountModels(
+  config: BridgeConfig,
+  configDir?: string,
+): Promise<CursorCliModel[]> {
+  if (providerForConfigDir(configDir).id === "claude") {
+    return fetchAcpAvailableModels(config, config.workspace, configDir).then(
+      (rows) => rows.map((row) => ({ id: row.modelId, name: row.name })),
+    );
+  }
+  return listCursorCliModels({
+    agentBin: config.agentBin,
+    timeoutMs: 60_000,
+    configDir: configDir ? path.resolve(configDir) : undefined,
+  });
 }
 
 /** Parse optional `configDir` query for GET /api/agent/models. */
@@ -121,7 +136,22 @@ export async function handleModels(
     filterForAcpCatalog,
     configDir,
   } = opts;
+  const provider = providerForConfigDir(configDir);
   let models = await getCachedCursorModels(config, modelCacheRef, configDir);
+  if (provider.id === "claude") {
+    json(res, 200, {
+      object: "list",
+      provider: provider.id,
+      modes: provider.modes,
+      data: models.map((m) => ({
+        id: m.id,
+        object: "model" as const,
+        owned_by: "anthropic" as const,
+        name: m.name,
+      })),
+    });
+    return;
+  }
   if (
     filterForAcpCatalog &&
     config.useAcp &&

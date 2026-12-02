@@ -116,6 +116,7 @@ Optional: `scripts/start-local.sh`, `scripts/env.local.sh`, `.env.example` (neve
 | Env aliases & defaults | `src/lib/env.ts`, `src/lib/config.ts` | **`CURSOR_BRIDGE_USE_ACP=true` by default**; CDSW inbound key |
 | Spawn CLI / ACP | `src/lib/agent-runner.ts`, `src/lib/cursor-cli.ts` | |
 | ACP client-tool passthrough | `src/lib/acp-client.ts`, `acp-tool-session.ts`, `client-tool-bridge.ts` | |
+| Agent providers (Cursor CLI, Claude Code) | `src/lib/providers/*`, `claude-account-store.ts`, `runtimes/claude-runtime.ts`, `docs/claude-provider.md` | `providerForConfigDir` picks the provider from the account dir (`account.json` with `provider: "claude"` means Claude Code). The provider builds the ACP launch (command, env, auth, session mode). Claude runs `@agentclientprotocol/claude-agent-acp` from `~/.cursor-api-proxy/runtimes/claude/<version>/`. `/v1` rotates Cursor accounts only |
 | OpenAI handlers | `src/lib/handlers/chat-completions.ts`, `responses.ts`, `completions.ts` | |
 | Anthropic handler | `src/lib/handlers/anthropic-messages.ts` | |
 | `/v1` auth (incl. CDSW) | `src/lib/bridge-api-auth.ts` | Dashboard/chat/plugins exempt |

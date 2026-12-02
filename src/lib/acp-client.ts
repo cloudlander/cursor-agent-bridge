@@ -31,6 +31,7 @@ import {
   matchCliModelToAcpCatalog,
   shouldRejectUnresolvedAcpModel,
 } from "./acp-model-match.js";
+import { buildAcpSpawnEnv } from "./acp-spawn.js";
 import { trackChildProcess } from "./process.js";
 import { DETACH_CHILDREN, killProcessTree } from "./process-tree-kill.js";
 
@@ -81,6 +82,10 @@ export type AcpRunOptions = AcpModelOptions & {
   spawnOptions?: { windowsVerbatimArguments?: boolean };
   /** When true, skip authenticate step (use when pre-authenticated via --api-key or agent login). */
   skipAuthenticate?: boolean;
+  /** ACP `authenticate` method (default `cursor_login`). */
+  authMethodId?: string;
+  /** Selected with `session/set_mode` after `session/new` when set. */
+  sessionModeId?: string;
   /** When true, log every raw JSON-RPC line from ACP stdout (very verbose). */
   rawDebug?: boolean;
   /** When aborted, the ACP child is killed (same as CLI path). */
@@ -107,44 +112,6 @@ export type AcpStreamResult = {
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-
-/** Avoid passing the entire parent environment into ACP children (may contain unrelated secrets). */
-function buildAcpSpawnEnv(
-  extra?: Record<string, string | undefined>,
-): NodeJS.ProcessEnv {
-  const inheritKeys = [
-    "PATH",
-    "PATHEXT",
-    "SystemRoot",
-    "WINDIR",
-    "COMSPEC",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "USERNAME",
-    "HOME",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMDATA",
-    "PUBLIC",
-    "NODE_OPTIONS",
-  ];
-  const out: NodeJS.ProcessEnv = {};
-  for (const k of inheritKeys) {
-    const v = process.env[k];
-    if (v !== undefined) out[k] = v;
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      if (v !== undefined) out[k] = v;
-    }
-  }
-  return out;
-}
 
 type AcpParsedMsg = {
   id?: number;
@@ -352,6 +319,33 @@ function configureAcpModel(
   );
 }
 
+function setAcpSessionMode(
+  stdin: NodeJS.WritableStream,
+  nextId: { current: number },
+  pending: Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+      timerId?: ReturnType<typeof setTimeout>;
+    }
+  >,
+  requestTimeoutMs: number,
+  sessionId: string,
+  modeId: string | undefined,
+): Promise<unknown> {
+  if (!modeId) return Promise.resolve(undefined);
+  debugAcp("ACP step: session/set_mode %s", modeId);
+  return sendRequest(
+    stdin,
+    nextId,
+    "session/set_mode",
+    { sessionId, modeId },
+    pending,
+    requestTimeoutMs,
+  );
+}
+
 function sendRequest(
   stdin: NodeJS.WritableStream,
   nextId: { current: number },
@@ -547,7 +541,7 @@ export function runAcpSync(
         if (!opts.skipAuthenticate) {
           debugAcp("ACP step: authenticate");
           await sendRequest(child.stdin, nextId, "authenticate", {
-            methodId: "cursor_login",
+            methodId: opts.authMethodId || "cursor_login",
           }, pending, requestTimeoutMs);
         } else {
           debugAcp("ACP step: authenticate (skipped, pre-authenticated)");
@@ -576,6 +570,14 @@ export function runAcpSync(
           sessionId,
           opts,
           sessionResult,
+        );
+        await setAcpSessionMode(
+          child.stdin,
+          nextId,
+          pending,
+          requestTimeoutMs,
+          sessionId,
+          opts.sessionModeId,
         );
 
         debugAcp("ACP step: session/prompt");
@@ -739,7 +741,7 @@ export function runAcpStream(
         if (!opts.skipAuthenticate) {
           debugAcp("ACP step: authenticate");
           await sendRequest(child.stdin, nextId, "authenticate", {
-            methodId: "cursor_login",
+            methodId: opts.authMethodId || "cursor_login",
           }, pending, requestTimeoutMs);
         } else {
           debugAcp("ACP step: authenticate (skipped, pre-authenticated)");
@@ -768,6 +770,14 @@ export function runAcpStream(
           sessionId,
           opts,
           sessionResult,
+        );
+        await setAcpSessionMode(
+          child.stdin,
+          nextId,
+          pending,
+          requestTimeoutMs,
+          sessionId,
+          opts.sessionModeId,
         );
 
         debugAcp("ACP step: session/prompt");

@@ -10,6 +10,7 @@ import {
   type AcpModelPlan,
   type AcpSessionModelState,
 } from "./acp-model.js";
+import { buildAcpSpawnEnv } from "./acp-spawn.js";
 import { trackChildProcess } from "./process.js";
 import { DETACH_CHILDREN, killProcessTree } from "./process-tree-kill.js";
 
@@ -86,41 +87,6 @@ export type AcpConnectionOptions = {
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-
-function buildAcpSpawnEnv(
-  extra?: Record<string, string | undefined>,
-): NodeJS.ProcessEnv {
-  const inheritKeys = [
-    "PATH",
-    "PATHEXT",
-    "SystemRoot",
-    "WINDIR",
-    "COMSPEC",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "USERNAME",
-    "HOME",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMDATA",
-    "PUBLIC",
-    "NODE_OPTIONS",
-  ];
-  const out: NodeJS.ProcessEnv = {};
-  for (const key of inheritKeys) {
-    const value = process.env[key];
-    if (value !== undefined) out[key] = value;
-  }
-  for (const [key, value] of Object.entries(extra ?? {})) {
-    if (value !== undefined) out[key] = value;
-  }
-  return out;
-}
 
 function parseLine(line: string): JsonRpcMessage | null {
   const trimmed = line.replace(/\r$/, "").trim();
@@ -268,9 +234,14 @@ export class AcpConnection {
     })) as AcpInitializeResult;
   }
 
-  async authenticate(): Promise<void> {
+  async authenticate(methodId = "cursor_login"): Promise<void> {
     debugAcp("ACP step: authenticate");
-    await this.request("authenticate", { methodId: "cursor_login" });
+    await this.request("authenticate", { methodId });
+  }
+
+  async setSessionMode(sessionId: string, modeId: string): Promise<void> {
+    debugAcp("ACP step: session/set_mode %s", modeId);
+    await this.request("session/set_mode", { sessionId, modeId });
   }
 
   async newSession(

@@ -1,9 +1,9 @@
 import * as path from "node:path";
 
-import { applyAccountCliAuthEnv } from "./account-cli-auth.js";
 import { AcpConnection, type AcpAvailableModel } from "./acp-connection.js";
-import { createRunConfigDir } from "./run-config-dir.js";
+import { acpSessionModelState } from "./acp-model.js";
 import { matchCliModelToAcpCatalog } from "./acp-model-match.js";
+import { providerForConfigDir } from "./providers/registry.js";
 import type { BridgeConfig } from "./config.js";
 import type { CursorCliModel } from "./cursor-cli.js";
 
@@ -41,49 +41,39 @@ function acpBucketFor(
   return bucket;
 }
 
-function acpSpawnArgs(config: BridgeConfig, workspaceDir: string): string[] {
-  const acpIndex = config.acpArgs.indexOf("acp");
-  if (acpIndex === -1) {
-    return ["--workspace", workspaceDir, ...config.acpArgs];
-  }
-  return [
-    ...config.acpArgs.slice(0, acpIndex),
-    "--workspace",
-    workspaceDir,
-    ...config.acpArgs.slice(acpIndex),
-  ];
-}
-
 export async function fetchAcpAvailableModels(
   config: BridgeConfig,
   workspaceDir: string,
   configDir?: string,
 ): Promise<AcpAvailableModel[]> {
-  const env = { ...config.acpEnv };
-  const runConfig = configDir ? createRunConfigDir(configDir) : undefined;
-  if (configDir && runConfig) {
-    applyAccountCliAuthEnv(env, configDir);
-    env.CURSOR_CONFIG_DIR = runConfig.dir;
-  }
-  const connection = new AcpConnection(
-    config.acpCommand,
-    acpSpawnArgs(config, workspaceDir),
-    {
+  const provider = providerForConfigDir(configDir);
+  const runConfig = configDir ? provider.openRunConfig(configDir) : undefined;
+  try {
+    const launch = provider.acpLaunch({
+      config,
+      workspaceDir,
+      effectiveChatOnly: false,
+      mode: "agent",
+      accountDir: configDir,
+      runConfigDir: runConfig?.dir,
+    });
+    const connection = new AcpConnection(launch.command, launch.args, {
       cwd: workspaceDir,
-      env,
+      env: launch.env,
       requestTimeoutMs: config.timeoutMs,
       spawnOptions: config.acpSpawnOptions,
-    },
-  );
-  try {
-    await connection.initialize();
-    if (!config.acpSkipAuthenticate) {
-      await connection.authenticate();
+    });
+    try {
+      await connection.initialize();
+      if (!launch.skipAuthenticate) {
+        await connection.authenticate(launch.authMethodId);
+      }
+      const session = await connection.newSession(workspaceDir, []);
+      return acpSessionModelState(session)?.models?.availableModels ?? [];
+    } finally {
+      await connection.close().catch(() => undefined);
     }
-    const session = await connection.newSession(workspaceDir, []);
-    return session.models?.availableModels ?? [];
   } finally {
-    await connection.close().catch(() => undefined);
     runConfig?.dispose();
   }
 }
