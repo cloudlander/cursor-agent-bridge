@@ -2738,8 +2738,11 @@ body.chat-right-panel-dragging * {
 }
 .chat-move-title { margin: 0; font-size: 15px; font-weight: 600; }
 .chat-move-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; min-height: 0; }
+/* ~10 rows visible (each row ≈ 35px + 4px gap); the rest scrolls. */
+.chat-move-list-scroll { flex: 0 1 auto; max-height: 386px; }
+.chat-move-archived-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted, inherit); cursor: pointer; }
 .chat-move-choice {
-  border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer;
+  flex-shrink: 0; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer;
   font: inherit; font-size: 13px; text-align: left; padding: 8px 10px; border-radius: 8px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }

@@ -80,21 +80,43 @@ function rewriteThreadPaths(
   return JSON.parse(json) as WebChatThread;
 }
 
+const MIN_LEADING_WORD_LENGTH = 3;
+
+/** Title without the "…" a truncated auto-title ends with; "" when it cannot name a file. */
+function matchableTitle(thread: WebChatThread): string {
+  const title = displayWebThreadTitle(thread);
+  if (title === PLACEHOLDER_CHAT_TITLE) return "";
+  const prefix = title.endsWith("…") ? title.slice(0, -1) : title;
+  return prefix.includes("/") || prefix.includes("\0") ? "" : prefix;
+}
+
 /**
- * Top-level entries of a workspace directory named like the chat: exact
- * (case-sensitive) name or a leading match. Dot entries and AGENTS.md are never
- * touched. Nothing matches for untitled chats or when another chat shares the name.
+ * An entry belongs to a chat when its name starts with the whole title, or starts
+ * with the title's first word followed by a separator (or nothing): "Report a b c"
+ * matches `Report.md` and `Report-data/`, but not `Reports`. Case-sensitive.
+ */
+function entryMatchesTitle(name: string, title: string): boolean {
+  if (!title) return false;
+  if (name.startsWith(title)) return true;
+  const word = title.split(/\s+/)[0] ?? "";
+  if (word.length < MIN_LEADING_WORD_LENGTH || !name.startsWith(word)) return false;
+  const next = name.charAt(word.length);
+  return next === "" || /[^\p{L}\p{N}]/u.test(next);
+}
+
+/**
+ * Top-level entries of a workspace directory named like the chat (see
+ * `entryMatchesTitle`). Dot entries and AGENTS.md are never touched, and an entry
+ * that also matches another chat in the workspace is left alone.
  */
 export function sessionNamedEntries(
   workspaceDir: string,
   thread: WebChatThread,
   otherThreads: WebChatThread[],
 ): string[] {
-  const title = displayWebThreadTitle(thread);
-  if (title === PLACEHOLDER_CHAT_TITLE) return [];
-  if (otherThreads.some((t) => displayWebThreadTitle(t) === title)) return [];
-  const prefix = title.endsWith("…") ? title.slice(0, -1) : title;
-  if (!prefix || prefix.includes("/") || prefix.includes("\0")) return [];
+  const title = matchableTitle(thread);
+  if (!title) return [];
+  const otherTitles = otherThreads.map(matchableTitle);
   let names: string[];
   try {
     names = fs.readdirSync(workspaceDir);
@@ -102,7 +124,13 @@ export function sessionNamedEntries(
     return [];
   }
   return names
-    .filter((n) => n.startsWith(prefix) && !n.startsWith(".") && n !== AGENTS_MD_NAME)
+    .filter(
+      (n) =>
+        !n.startsWith(".") &&
+        n !== AGENTS_MD_NAME &&
+        entryMatchesTitle(n, title) &&
+        !otherTitles.some((t) => entryMatchesTitle(n, t)),
+    )
     .map((n) => path.join(workspaceDir, n));
 }
 

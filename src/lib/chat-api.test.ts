@@ -367,6 +367,7 @@ describe("chat API", () => {
       fs.writeFileSync(path.join(dir, "Report-data", "a.txt"), "a");
       fs.writeFileSync(path.join(dir, "Report.md"), "md");
       fs.writeFileSync(path.join(dir, "report.md"), "lower");
+      fs.writeFileSync(path.join(dir, "Reports.md"), "plural");
       fs.writeFileSync(path.join(dir, "Other.md"), "other");
       const mk = (id: string, title: string) => ({
         id,
@@ -384,7 +385,7 @@ describe("chat API", () => {
         headers: json,
         body: JSON.stringify({
           activeId: "t1",
-          threads: [mk("t1", "Report"), mk("t2", "Other")],
+          threads: [mk("t1", "Report a b c"), mk("t2", "Other")],
         }),
       });
       const ws = (
@@ -405,6 +406,7 @@ describe("chat API", () => {
       expect(fs.existsSync(path.join(dir, "Report.md"))).toBe(false);
       expect(fs.existsSync(path.join(dir, "Report-data"))).toBe(false);
       expect(fs.existsSync(path.join(dir, "report.md"))).toBe(true);
+      expect(fs.existsSync(path.join(dir, "Reports.md"))).toBe(true);
       expect(fs.existsSync(path.join(dir, "Other.md"))).toBe(true);
 
       const del = await fetchJson(port, "/api/chat/threads/t2?workspaceId=default", {

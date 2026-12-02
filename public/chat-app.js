@@ -2902,7 +2902,8 @@
   /** Modal listing every workspace except `fromId`; resolves to a workspace id, 'new', or null. */
   function pickMoveTarget(fromId) {
     return new Promise(resolve => {
-      const targets = state.workspaces.filter(w => w.id !== fromId && !w.archived);
+      const candidates = state.workspaces.filter(w => w.id !== fromId);
+      const hasArchived = candidates.some(w => w.archived);
       let backdrop;
       const finish = value => {
         document.removeEventListener('keydown', onKey, true);
@@ -2919,16 +2920,31 @@
         class: `chat-move-choice${extra}`,
         onclick: () => finish(value),
       }, label);
+      const list = el('div', { class: 'chat-move-list chat-move-list-scroll' });
+      const renderList = showArchived => {
+        list.replaceChildren(...candidates
+          .filter(w => showArchived || !w.archived)
+          .map(w => choice(w.archived ? `${w.name} (archived)` : w.name, w.id)));
+      };
+      renderList(false);
+      const archivedToggle = hasArchived
+        ? el('label', { class: 'chat-move-archived-toggle' },
+          el('input', {
+            type: 'checkbox',
+            onchange: e => renderList(e.target.checked),
+          }),
+          el('span', {}, 'Show archived workspaces'),
+        )
+        : null;
       backdrop = el('div', {
         class: 'chat-move-backdrop',
         onclick: e => { if (e.target === backdrop) finish(null); },
       },
         el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Move chat to workspace' },
           el('h2', { class: 'chat-move-title' }, 'Move chat to…'),
-          el('div', { class: 'chat-move-list' },
-            ...targets.map(w => choice(w.name, w.id)),
-            choice('+ New workspace', 'new', ' chat-move-choice-new'),
-          ),
+          archivedToggle,
+          list,
+          choice('+ New workspace', 'new', ' chat-move-choice-new'),
           el('div', { class: 'chat-move-foot' },
             el('button', { type: 'button', class: 'btn small', onclick: () => finish(null) }, 'Cancel'),
           ),
