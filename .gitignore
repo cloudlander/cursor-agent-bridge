@@ -3,6 +3,7 @@ dist/
 .cai/
 .claude/
 .cursor-api-proxy/
+.cursor-api-proxy-backups/
 # Cursor / Claude local IDE settings
 *.log
 .env

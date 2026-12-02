@@ -47,8 +47,8 @@ describe("describeMcpServer", () => {
 describe("cursorProjectSlug", () => {
   it("collapses non-alphanumeric runs", () => {
     expect(
-      cursorProjectSlug("/nonexistent/.cai/home/.cursor-api-proxy/workspaces/ws_2d4f"),
-    ).toBe("nonexistent-cai-home-cursor-api-proxy-workspaces-ws-2d4f");
+      cursorProjectSlug("/nonexistent/home/.cursor-api-proxy/workspaces/ws_2d4f"),
+    ).toBe("nonexistent-home-cursor-api-proxy-workspaces-ws-2d4f");
   });
 });
 

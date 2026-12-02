@@ -10,9 +10,10 @@
 set -eu
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CAI_HOME="${ROOT}/.cai/home"
-LOG="${ROOT}/.cai/startup.log"
-CLI_PIDFILE="${ROOT}/.cai/cli.pid"
+RUN_DIR="${HOME}/.cursor-api-proxy"
+mkdir -p "${RUN_DIR}"
+LOG="${RUN_DIR}/startup.log"
+CLI_PIDFILE="${RUN_DIR}/cli.pid"
 MODE="${1:-start}"
 
 log() {
@@ -182,7 +183,6 @@ kill_cli_pid() {
 }
 
 cmd_stop() {
-  export HOME="${CAI_HOME}"
   export PATH="${HOME}/.local/bin:${PATH}"
   export CURSOR_API_PROXY_ROOT="${ROOT}"
   export CURSOR_BRIDGE_HOST="${CURSOR_BRIDGE_HOST:-127.0.0.1}"
@@ -286,42 +286,19 @@ ensure_cursor_cli_auth() {
     return 0
   fi
 
-  local dest="${CAI_HOME}/.config/cursor/auth.json"
-  if [[ -f "${dest}" ]]; then
+  if [[ -f "${HOME}/.config/cursor/auth.json" ]]; then
     return 0
   fi
 
-  local src=""
-  local real_home
-  real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
-  for candidate in \
-    "${ROOT}/.config/cursor/auth.json" \
-    "${real_home}/.config/cursor/auth.json"
-  do
-    if [[ -n "${candidate}" && -f "${candidate}" ]]; then
-      src="${candidate}"
-      break
-    fi
-  done
-
-  if [[ -n "${src}" ]]; then
-    mkdir -p "$(dirname "${dest}")"
-    cp "${src}" "${dest}"
-    chmod 600 "${dest}"
-    log "Copied Cursor CLI auth from ${src}"
-    return 0
-  fi
-
-  log "WARNING: Cursor CLI is not authenticated in ${CAI_HOME}."
+  log "WARNING: Cursor CLI is not authenticated for HOME=${HOME}."
   log "  Open the dashboard and use Sign in with Cursor, or set CURSOR_API_KEY on the application."
-  log "  CLI alternative: HOME=${CAI_HOME} agent login"
+  log "  CLI alternative: agent login"
   return 0
 }
 
 prepare_worker_env() {
   : "${CDSW_API_KEY:?CDSW_API_KEY is not set}"
 
-  export HOME="${CAI_HOME}"
   export PATH="${HOME}/.local/bin:${PATH}"
   export CURSOR_API_PROXY_ROOT="${ROOT}"
   export CURSOR_BRIDGE_HOST="127.0.0.1"
@@ -356,13 +333,13 @@ prepare_worker_env() {
   log "  bridge port: ${CURSOR_BRIDGE_PORT} on ${CURSOR_BRIDGE_HOST} (CLI not started yet)"
 
   if bootstrap_needed; then
-    log "Bootstrapping project-local CAI runtime (agent, npm, and/or build)..."
+    log "Bootstrapping CAI runtime under ${HOME} (agent, npm, and/or build)..."
     bash "${ROOT}/scripts/bootstrap-cai-application.sh" >>"${LOG}" 2>&1
   fi
 
   NODE_BIN="$(find_agent_node || true)"
   if [[ -z "${NODE_BIN}" || ! -x "${NODE_BIN}" ]]; then
-    log "Node.js not found under ${CAI_HOME}. Run scripts/bootstrap-cai-application.sh in a session."
+    log "Node.js not found under ${HOME}/.local/share/cursor-agent. Run scripts/bootstrap-cai-application.sh in a session."
     exit 1
   fi
 
@@ -397,7 +374,6 @@ wait_cli_healthz() {
 }
 
 run_cli_until_exit() {
-  mkdir -p "${ROOT}/.cai"
   "${NODE_BIN}" "${ROOT}/dist/cli.js" &
   local cli_pid=$!
   echo "${cli_pid}" >"${CLI_PIDFILE}"

@@ -62,7 +62,7 @@ describe("workspace-file", () => {
   });
 
   it("allows images under workspace", () => {
-    const assetsDir = path.join(tmpDir, ".cai", "home", ".cursor", "projects", "p", "assets");
+    const assetsDir = path.join(tmpDir, ".cursor", "projects", "p", "assets");
     fs.mkdirSync(assetsDir, { recursive: true });
     const img = path.join(assetsDir, "diagram.png");
     fs.writeFileSync(img, Buffer.from([0x89, 0x50, 0x4e, 0x47]));

@@ -148,7 +148,7 @@ The plist label is **`com.cursor-api-proxy`**. Use **`cursor-api-proxy disable`*
 | `~/.cursor-api-proxy/proxy.pid` | Written by the running Node process for the dashboard |
 | `scripts/restore-acp-to-web.mjs` | Import an ACP `store.db` session into Web Chat (see README) |
 
-On Cloudera AI, `HOME` is usually `.cai/home/` under the project; the same
+On Cloudera AI the application uses the engine's default `HOME`; the same
 `.cursor-api-proxy/` paths live there.
 
 ---

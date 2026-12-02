@@ -6,12 +6,12 @@ Short checklist for agents operating this bridge on a **CAI Application** engine
 
 - Application script: `app.py` (shebang runner for `app.sh`).
 - Engine env must include: `CDSW_API_KEY`. Listen port: `CDSW_APP_PORT` is usual on CAI; if it is in use, `app.sh` tries `CDSW_PUBLIC_PORT`, then `CDSW_READONLY_PORT`, then an explicit `CURSOR_BRIDGE_PORT`. If none are set or bindable, startup exits with an error.
-- Cursor CLI credentials (for agent runs): `CURSOR_API_KEY`, `auth.json` under `.cai/home/.config/cursor/`, or **Sign in with Cursor** on the dashboard after the app starts (no auth required for `app.sh` to bind the port).
+- Cursor CLI credentials (for agent runs): `CURSOR_API_KEY`, `auth.json` under `~/.config/cursor/`, or **Sign in with Cursor** on the dashboard after the app starts (no auth required for `app.sh` to bind the port).
 
 ## Bootstrap sequence
 
 1. **Build + register** (prototype **build-project** job): `scripts/bootstrap-cai-application.py` runs bootstrap (`scripts/bootstrap-cai-application.sh`) then `scripts/create-cai-application.sh` (needs `CDSW_APIV2_KEY`, project id, domain).
-2. **Install Cursor CLI into isolated home**: bootstrap script (installs npm via bundled Node when the session has no npm).
+2. **Install Cursor CLI into the default home (`~/.local`)**: bootstrap script (installs npm via bundled Node when the session has no npm).
 
 Bootstrap and `app.sh` **rebuild automatically** when any `src/` or `public/` file is newer than `dist/cli.js`. Set `CAI_FORCE_BUILD=1` to force a full rebuild after git pull.
 
@@ -19,16 +19,16 @@ Application **subdomain**: set `CAI_APP_SUBDOMAIN` or prototype `APP_SUBDOMAIN` 
 
 On application start, `app.sh`:
 
-- Sets `HOME` to `.cai/home`
+- Uses the engine's default `HOME` (does not override it); agent, node and npm live under `~/.local`, state under `~/.cursor-api-proxy`
 - Picks the first bindable port among `CDSW_APP_PORT` → `CDSW_PUBLIC_PORT` → `CDSW_READONLY_PORT` → `CURSOR_BRIDGE_PORT` and sets `CURSOR_BRIDGE_PORT`
 - Runs bootstrap if `agent` or `dist/cli.js` missing
-- Copies existing `auth.json` from project or user home when present; otherwise logs a warning and still starts
+- Logs a warning and still starts when no `~/.config/cursor/auth.json` or `CURSOR_API_KEY` is present
 - Sets `CURSOR_AGENT_BIN` and bundled Node via `CURSOR_API_PROXY_NODE`
 - Sets `CURSOR_BRIDGE_TERMINAL_SSH_PORT=2222` unless already set (Cloudera AI sshd; the process default is 22)
 - Sets `CURSOR_BRIDGE_APPROVE_MCPS=true` unless already set, so agent runs pass `--approve-mcps`
 - Runs Node on `dist/cli.js` as a child until it exits (`app.sh` / `app.sh start`). **`app.py`** runs `app.sh keepalive` so Dashboard **Restart proxy** (`app.sh stop`) can kill the CLI and the worker brings it back without a full application restart.
 - Plugin registry init (CLI cache import + redeploy) runs on **first** visit to `/plugins` or `/api/plugins/*`, not at listen time — dashboard, chat, and `/v1` start as soon as the port is up.
-- Logs loopback dashboard URLs in `.cai/startup.log` only after `/healthz` responds (default wait up to **120s**, override with `CURSOR_BRIDGE_STARTUP_WAIT_SEC`). Earlier log lines show the chosen port while bootstrap or Node startup is still running.
+- Logs loopback dashboard URLs in `~/.cursor-api-proxy/startup.log` only after `/healthz` responds (default wait up to **120s**, override with `CURSOR_BRIDGE_STARTUP_WAIT_SEC`). Earlier log lines show the chosen port while bootstrap or Node startup is still running.
 
 Optional **`app.sh` modes** (second argument or first subcommand):
 
@@ -105,16 +105,16 @@ Set `CURSOR_BRIDGE_UPSTREAM_SYNC=true` on the application only when this deploym
 |---------|--------------|--------|
 | 401 on `/v1` | Wrong or missing `CDSW_API_KEY` / bridge key, or `Remote-user-perm: Unauthorized` when CAI auth is on | Match application env; read `CURSOR_BRIDGE_CDSW_BYPASS_AUTHENTICATION` in startup log; check `bridge-api-auth.ts` |
 | Agent exits mid-stream | `CURSOR_BRIDGE_TIMEOUT_MS` too low | Raise in application env (CAI default 900000) |
-| `agent: not found` | Bootstrap not run | Run `bootstrap-cai-application.sh`; verify `.cai/home/.local/bin/agent` |
-| `npm not found` during build | Session lacks npm; agent bundle has only `node` | Re-run bootstrap; check `.cai/home/.local/bin/npm` |
-| `/usr/bin/env: 'node': No such file` after npm install | Bundled `node` was not on `PATH` (npm shebang) | Re-run bootstrap (symlinks `.cai/home/.local/bin/node`); or `ln -sf …/versions/*/node .cai/home/.local/bin/node` |
+| `agent: not found` | Bootstrap not run | Run `bootstrap-cai-application.sh`; verify `~/.local/bin/agent` |
+| `npm not found` during build | Session lacks npm; agent bundle has only `node` | Re-run bootstrap; check `~/.local/bin/npm` |
+| `/usr/bin/env: 'node': No such file` after npm install | Bundled `node` was not on `PATH` (npm shebang) | Re-run bootstrap (symlinks `~/.local/bin/node`); or `ln -sf …/versions/*/node ~/.local/bin/node` |
 | Dashboard looks like upstream only (no Chat/Plugins/Sign in) | Stale checkout or upstream `public/index.html` | Pull latest; run bootstrap or restart app (rebuilds when `public/` changed); open `/chat` and `/plugins` directly |
-| ACP session missing from `/chat` | Transcript is only in `store.db`, which Web Chat does not read | `npm run restore-acp-to-web -- .cai/home/.cursor-api-proxy/accounts/<account>/acp-sessions/<id>` (see README) |
-| Empty models list | CLI not logged in | Set `CURSOR_API_KEY` or `HOME=.cai/home agent login` |
-| Hang on startup | Stale `cursor --version` | `app.sh` already reaps; check `.cai/startup.log` |
+| ACP session missing from `/chat` | Transcript is only in `store.db`, which Web Chat does not read | `npm run restore-acp-to-web -- ~/.cursor-api-proxy/accounts/<account>/acp-sessions/<id>` (see README) |
+| Empty models list | CLI not logged in | Set `CURSOR_API_KEY` or `agent login` |
+| Hang on startup | Stale `cursor --version` | `app.sh` already reaps; check `~/.cursor-api-proxy/startup.log` |
 | `Permission denied` on `app.sh` / bootstrap after `git pull` | Script committed without executable bit (older clones) | `git pull` again after upstream fix, or `git update-index --chmod=+x app.sh scripts/*.sh` and commit; temporary: `bash app.sh` |
 
-Logs: `.cai/startup.log` (application stdout from `app.sh`), proxy stderr from the Node process, `sessions.log` under configured `HOME`.
+Logs: `~/.cursor-api-proxy/startup.log` (application stdout from `app.sh`), proxy stderr from the Node process, `sessions.log` under configured `HOME`.
 
 ## Agent mode vs ask mode
 

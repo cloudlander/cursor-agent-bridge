@@ -50,8 +50,8 @@ These rules match common open-source and Cursor agent best practices. Follow the
 ### Git and GitHub
 
 1. **Do not commit unless the user asks** — stage only what the task requires; never commit secrets or local runtime dirs.
-2. **Never commit secrets** — `CDSW_API_KEY`, `CURSOR_API_KEY`, `CURSOR_BRIDGE_API_KEY`, `auth.json`, `.env` with real values, CAI `.cai/home` contents.
-3. **Respect `.gitignore`** — `node_modules/`, `.cai/`, `.claude/`, `.cursor-api-proxy/`, logs, `chat-store.json`, local plugin state.
+2. **Never commit secrets** — `CDSW_API_KEY`, `CURSOR_API_KEY`, `CURSOR_BRIDGE_API_KEY`, `auth.json`, `.env` with real values, CLI `~/.config/cursor` contents.
+3. **Respect `.gitignore`** — `node_modules/`, `.claude/`, `.cursor-api-proxy/`, logs, `chat-store.json`, local plugin state.
 4. **Branch naming** — `fix/…`, `feat/…`, `docs/…`, `chore/upstream-sync-…` (short, kebab-case).
 5. **Pull requests** — include Summary + Test plan; link issues when applicable; call out **bridge-only** vs **upstream-aligned** changes.
 6. **No destructive git** — no `push --force` to `main`, no `reset --hard`, no skipping hooks, unless the user explicitly requests it.
@@ -225,10 +225,11 @@ Optional deploy path; same codebase runs on any Node 22+ host.
 |-------|----------------|
 | Application entry | `app.py` → `app.sh` |
 | Project root | Directory containing this `AGENTS.md` |
-| Isolated CLI `HOME` | `.cai/home/` (runtime; not in git) |
+| CLI `HOME` | Engine default `$HOME` (not overridden); agent in `~/.local`, state in `~/.cursor-api-proxy` |
 | Node entry | `dist/cli.js` |
 | Bootstrap | `scripts/bootstrap-cai-application.sh` |
 | Register CAI app | `scripts/create-cai-application.sh` (also invoked from `bootstrap-cai-application.py`) |
+| Back up / restore workspaces, MCP config, skills and apps | `scripts/backup-workspaces.sh [dir] [--no-apps] [--no-mcp] [--no-skills] [--accounts]` → `~/.cursor-api-proxy-backups/workspaces-<ts>.tar.gz` (mode 600; includes MCP credentials; `--accounts` also adds Cursor login tokens from `<state>/accounts` and `~/.config/cursor`, minus acp-sessions/chats/caches); `scripts/restore-workspaces.sh <archive\|latest> [--yes] [--no-apps] [--no-mcp] [--no-skills] [--accounts]` (stop the bridge first; rewrites old HOME paths) |
 
 **`app.sh` defaults (override with env):**
 
@@ -241,9 +242,9 @@ Optional deploy path; same codebase runs on any Node 22+ host.
 - `/v1` auth: **`CDSW_API_KEY`** unless `CURSOR_BRIDGE_DISABLE_CDSW_INBOUND_KEY=1`
 - Startup stdout logs: `LLM /v1 auth: CDSW_API_KEY=…`
 
-**Cursor CLI auth:** `CURSOR_API_KEY`, `auth.json` under `.cai/home/.config/cursor/`, or dashboard **Sign in with Cursor**. **`app.sh` starts without CLI auth** so first-time dashboard login works.
+**Cursor CLI auth:** `CURSOR_API_KEY`, `auth.json` under `~/.config/cursor/`, or dashboard **Sign in with Cursor**. **`app.sh` starts without CLI auth** so first-time dashboard login works.
 
-Bootstrap installs **npm** via bundled Cursor agent **node** when system npm is missing; symlinks `node` into `.cai/home/.local/bin`. See [docs/CAI-DEPLOYMENT.md](./docs/CAI-DEPLOYMENT.md).
+Bootstrap installs **npm** via bundled Cursor agent **node** when system npm is missing; symlinks `node` into `~/.local/bin`. See [docs/CAI-DEPLOYMENT.md](./docs/CAI-DEPLOYMENT.md).
 
 ---
 

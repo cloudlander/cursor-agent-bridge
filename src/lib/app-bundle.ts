@@ -93,7 +93,7 @@ function containsDir(root: string, name: string): boolean {
 
 function isUnsafeBundleRoot(root: string, appsDir: string): boolean {
   const resolved = path.resolve(root);
-  if (containsDir(resolved, ".git") || containsDir(resolved, ".cai")) return true;
+  if (containsDir(resolved, ".git")) return true;
   const home = process.env.HOME?.trim();
   if (home && path.resolve(home) === resolved) return true;
   const apps = path.resolve(appsDir);
@@ -246,7 +246,7 @@ function readTree(root: string): { ok: true; files: Walked[] } | AppBundleFailur
       return { ok: false, status: 400, error: "app directory is not readable" };
     }
     for (const ent of entries) {
-      if (ent.name === ".git" || ent.name === ".cai") continue;
+      if (ent.name === ".git") continue;
       const abs = path.join(dir, ent.name);
       const info = classify(abs, root);
       if (info.kind === "skip") continue;
