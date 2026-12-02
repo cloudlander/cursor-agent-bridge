@@ -2281,6 +2281,31 @@
   }
 
   /**
+   * Assigning a long value leaves the caret at the end, so the editor opens on the
+   * bottom-right of the file. Pin the caret and both layers (textarea + highlight) to the top-left.
+   * Repeated after layout because browsers apply that caret scroll on a later frame.
+   */
+  function pinMdEditorOrigin(area, pre) {
+    let settled = false;
+    const stop = () => { settled = true; };
+    area.addEventListener('pointerdown', stop, { once: true });
+    area.addEventListener('keydown', stop, { once: true });
+    const pin = () => {
+      if (settled) return;
+      if (!area.disabled) {
+        try { area.setSelectionRange(0, 0); } catch { /* not focusable yet */ }
+      }
+      area.scrollTop = 0;
+      area.scrollLeft = 0;
+      pre.scrollTop = 0;
+      pre.scrollLeft = 0;
+    };
+    pin();
+    requestAnimationFrame(() => { pin(); requestAnimationFrame(pin); });
+    setTimeout(pin, 0);
+  }
+
+  /**
    * Modal editor for a workspace: its AGENTS.md (a transparent textarea over a highlight.js-rendered <pre>)
    * and whether /v1 API requests run the agent in it.
    */
@@ -2446,7 +2471,8 @@
       pathNote.textContent = data.path || '';
       if (!data.exists) status.textContent = 'AGENTS.md does not exist yet — saving content will create it';
       render();
-      area.focus();
+      pinMdEditorOrigin(area, pre);
+      area.focus({ preventScroll: true });
     } catch (e) {
       toast(e.message || 'Could not load AGENTS.md');
       if (backdrop.isConnected) close();
@@ -2700,6 +2726,7 @@
         }
         if (!nameInput.value.trim()) nameInput.value = file.name.replace(/\.[^.]*$/, '').slice(0, 64);
         render();
+        pinMdEditorOrigin(area, pre);
         updateStatus();
         status.textContent = `Loaded ${file.name} — not saved yet`;
       });
@@ -2745,7 +2772,8 @@
           saveBtn.disabled = false;
           loaded = true;
           render();
-          area.focus();
+          pinMdEditorOrigin(area, pre);
+          area.focus({ preventScroll: true });
         } catch (e) {
           toast(e.message || 'Could not load template');
           if (backdrop.isConnected) finish(false);
