@@ -1792,6 +1792,71 @@ body.chat-right-panel-dragging * {
   background: var(--panel-2);
 }
 
+.chat-avatar-col {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.chat-pick {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-soft);
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.chat-pick:hover {
+  color: #fff;
+  background: var(--blue);
+  border-color: var(--blue);
+}
+
+.chat-pick.selected {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: var(--blue);
+  border-color: var(--blue);
+  cursor: default;
+}
+
+.chat-pick-delete {
+  font-size: 12px;
+}
+
+.chat-pick-delete:hover {
+  background: var(--red, #d33);
+  border-color: var(--red, #d33);
+}
+
+.chat-msg.candidate.unpicked .chat-msg-body {
+  opacity: 0.6;
+  border-left-color: var(--border-soft);
+}
+
+.chat-msg.candidate.unpicked .chat-msg-body:hover { opacity: 1; }
+
+.chat-msg.candidate .chat-msg-body {
+  border-left: 2px solid var(--blue);
+  padding-left: 10px;
+}
+
+.chat-candidate-badge {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+
+.chat-msg.candidate .chat-msg-actions { opacity: 1; }
+
 .chat-code-block,
 .chat-mermaid-block {
   margin: 12px 0;

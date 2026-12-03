@@ -973,18 +973,26 @@ export async function handleChatCompletions(
     let agentSignal: AbortSignal;
     let webSyncMessages: WebThreadSyncMessage[] = [];
     if (webThreadId) {
-      webSyncMessages = cleanMessages
+      // Compare threads: the prompt omits unpicked options (or all replies on a compare turn),
+      // while the stored thread keeps the full history including every option.
+      const hasStore = Array.isArray(body.storeMessages);
+      const compare = body.compare === true && hasStore;
+      webSyncMessages = (hasStore ? body.storeMessages! : cleanMessages)
         .filter((m: { role?: string }) => m?.role === "user" || m?.role === "assistant")
         .map((m: any) => ({
           role: String(m.role),
           content: m.content,
           attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
+          ...(hasStore && m.candidate === true
+            ? { candidate: true, ...(m.picked === true ? { picked: true } : {}) }
+            : {}),
         }));
       await syncWebThreadFromChatRequest(config, webThreadId, {
         model: displayModel,
         mode,
         messages: webSyncMessages,
         workspaceId,
+        compare,
       }).catch(() => undefined);
       // The Chat page sends the label it showed the user; fall back to the resolved values.
       const runInfo =

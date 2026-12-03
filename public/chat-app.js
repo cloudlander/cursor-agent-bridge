@@ -1005,6 +1005,76 @@
     return !!thread && state.streams.has(thread.id);
   }
 
+  /** Compare groups: runs of consecutive candidate replies to one prompt. */
+  function candidateGroups(thread) {
+    const groups = [];
+    let cur = null;
+    for (const m of thread?.messages || []) {
+      if (m.role === 'assistant' && m.candidate) {
+        if (!cur) groups.push((cur = []));
+        cur.push(m);
+      } else {
+        cur = null;
+      }
+    }
+    return groups;
+  }
+
+  /** Compare mode: a group that has no picked option yet blocks sending. */
+  function hasPendingPick(thread = activeThread()) {
+    return candidateGroups(thread).some(g => !g.some(m => m.picked));
+  }
+
+  /** A lone option has nothing to be compared with, so it becomes a normal reply. */
+  function settleCandidates(thread) {
+    for (const g of candidateGroups(thread)) {
+      if (g.length > 1 || g.some(m => m.streaming)) continue;
+      for (const m of g) {
+        delete m.candidate;
+        delete m.picked;
+      }
+    }
+  }
+
+  /** Unpicked options stay in the thread (and store) but are not sent to the model as history. */
+  function isUnpickedCandidate(m) {
+    return !!m.candidate && !m.picked;
+  }
+
+  /** Continue the conversation with `chosen`; the other options are kept, dimmed, until deleted. */
+  function pickCandidate(chosen) {
+    const thread = activeThread();
+    if (!thread || isBusy(thread) || !chosen?.candidate) return;
+    const group = candidateGroups(thread).find(g => g.includes(chosen));
+    if (!group) return;
+    for (const m of group) delete m.picked;
+    chosen.picked = true;
+    touch(thread);
+    markThreadDirty(thread.id);
+    renderMessages();
+    renderComposerState();
+    $('chat-input')?.focus();
+  }
+
+  function deleteCandidate(target) {
+    const thread = activeThread();
+    if (!thread || isBusy(thread) || !target?.candidate) return;
+    const idx = thread.messages.indexOf(target);
+    if (idx < 0) return;
+    thread.messages.splice(idx, 1);
+    settleCandidates(thread);
+    touch(thread);
+    markThreadDirty(thread.id);
+    renderMessages();
+    renderComposerState();
+  }
+
+  function warnPendingPick(thread) {
+    if (!hasPendingPick(thread)) return false;
+    toast('Choose a response with ✓ before continuing');
+    return true;
+  }
+
   function finalizeInterruptedMessages(threads, activeGenerationIds = new Set()) {
     for (const t of threads) {
       if (activeGenerationIds.has(t.id)) continue;
@@ -3410,7 +3480,16 @@
     }
     const isLast = i === thread.messages.length - 1;
     if (!isUser && isLast && !m.streaming && !busy) {
-      actions.appendChild(actionBtn('Regenerate', 'Regenerate response', regenerateReply));
+      if (!m.candidate && !hasPendingPick(thread)) {
+        actions.appendChild(actionBtn('Regenerate', 'Regenerate response', regenerateReply));
+      }
+      if (m.candidate || !m.error) {
+        actions.appendChild(actionBtn(
+          'Compare',
+          'Ask again with your prompts only (no previous replies) and compare the answers',
+          compareReply,
+        ));
+      }
     }
     if (!isUser && !m.streaming && typeof m.durationMs === 'number') {
       const d = m.ts ? new Date(m.ts) : null;
@@ -3434,10 +3513,41 @@
       wireCopyButtons(bubble);
       wireMermaidDiagrams(bubble);
     }
+    let side = avatar;
+    let dimmed = false;
+    if (!isUser && m.candidate) {
+      const cands = candidateGroups(thread).find(g => g.includes(m)) || [m];
+      const resolved = cands.some(x => x.picked);
+      dimmed = resolved && !m.picked;
+      body.prepend(el('div', { class: 'chat-candidate-badge' },
+        `Option ${cands.indexOf(m) + 1} of ${cands.length}${m.picked ? ' · selected' : ''}`));
+      const col = [avatar];
+      if (!m.streaming && !m.error && !busy && !m.picked) {
+        col.push(el('button', {
+          type: 'button',
+          class: 'chat-pick',
+          title: resolved ? 'Continue with this response instead' : 'Use this response',
+          'aria-label': 'Select this response',
+          onclick: () => pickCandidate(m),
+        }, '✓'));
+      } else if (m.picked) {
+        col.push(el('span', { class: 'chat-pick selected', title: 'Selected response', 'aria-label': 'Selected' }, '✓'));
+      }
+      if (!m.streaming && !busy) {
+        col.push(el('button', {
+          type: 'button',
+          class: 'chat-pick chat-pick-delete',
+          title: 'Delete this option',
+          'aria-label': 'Delete this option',
+          onclick: () => deleteCandidate(m),
+        }, '🗑'));
+      }
+      side = el('div', { class: 'chat-avatar-col' }, ...col);
+    }
     return el('article', {
-      class: `chat-msg ${isUser ? 'user' : 'assistant'}${m.streaming ? ' streaming' : ''}`,
+      class: `chat-msg ${isUser ? 'user' : 'assistant'}${m.streaming ? ' streaming' : ''}${m.candidate ? ' candidate' : ''}${dimmed ? ' unpicked' : ''}`,
       'data-idx': String(i),
-    }, avatar, body);
+    }, side, body);
   }
 
   function renderMessages(opts = {}) {
@@ -3808,7 +3918,9 @@
       } else {
         input.placeholder = busy
           ? 'Generating… (you can type your next message)'
-          : 'Message the agent…';
+          : hasPendingPick()
+            ? 'Choose a response with ✓ to continue…'
+            : 'Message the agent…';
       }
     }
     const hint = document.querySelector('.chat-hint');
@@ -4124,18 +4236,27 @@
     return payload;
   }
 
-  function buildPayload(thread) {
+  /** Compare turn: prompt = user messages only; `storeMessages` keeps the full history and candidates server-side. */
+  function buildPayload(thread, opts = {}) {
     const cfg = state.config || {};
+    const stored = thread.messages.filter(m => !m.streaming && !m.error && messageHasPayload(m));
+    const sendable = stored.filter(m => !isUnpickedCandidate(m));
     const payload = {
       threadId: thread.id,
       workspaceId: thread.workspaceId || state.currentWorkspaceId || 'default',
       model: thread.model || cfg.defaultModel,
       mode: effectiveThreadMode(thread),
       stream: true,
-      messages: thread.messages
-        .filter(m => !m.streaming && !m.error && messageHasPayload(m))
-        .map(mapMessageForApi),
+      messages: (opts.compare ? sendable.filter(m => m.role === 'user') : sendable).map(mapMessageForApi),
     };
+    if (opts.compare) payload.compare = true;
+    if (opts.compare || stored.some(m => m.candidate)) {
+      payload.storeMessages = stored.map(m => ({
+        ...mapMessageForApi(m),
+        ...(m.candidate ? { candidate: true } : {}),
+        ...(m.picked ? { picked: true } : {}),
+      }));
+    }
     const accountDir = thread.accountConfigDir || activeAccountConfigDir();
     payload.accountConfigDir = accountDir || '';
     const runInfo = currentRunInfo(thread);
@@ -4273,6 +4394,7 @@
       msg.streaming = false;
       sanitizeAssistantMessage(msg);
       state.streams.delete(thread.id);
+      settleCandidates(thread);
       if (!msg.interrupted) touch(thread);
       else applyAutoTitle(thread);
       renderComposerState();
@@ -4358,10 +4480,10 @@
 
       // Nothing on the server: the request never made it. Re-send once the prompt is known.
       const prev = thread.messages[thread.messages.length - 2];
-      if (!last.content?.trim() && prev?.role === 'user') {
-        thread.messages.pop();
+      if (!last.content?.trim() && (prev?.role === 'user' || (last.candidate && prev?.candidate))) {
+        const compare = !!thread.messages.pop()?.candidate;
         toast('Connection restored — retrying…');
-        void startAssistant(thread);
+        void startAssistant(thread, compare ? { compare: true } : {});
       }
     } catch {
       scheduleInterruptedRecovery(thread);
@@ -4379,7 +4501,7 @@
   }
 
   /** Streams an assistant reply for `thread` (last message must be the pending assistant). */
-  async function runAssistantStream(thread) {
+  async function runAssistantStream(thread, opts = {}) {
     const msg = thread.messages[thread.messages.length - 1];
     const runInfo = currentRunInfo(thread);
     if (runInfo) msg.runInfo = runInfo;
@@ -4393,7 +4515,7 @@
       const res = await apiFetch('/api/agent/chat', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(buildPayload(thread)),
+        body: JSON.stringify(buildPayload(thread, opts)),
         signal: ac.signal,
       });
 
@@ -4479,6 +4601,7 @@
       msg.streaming = false;
       sanitizeAssistantMessage(msg);
       state.streams.delete(thread.id);
+      settleCandidates(thread);
       if (!msg.interrupted) touch(thread);
       else applyAutoTitle(thread);
       renderComposerState();
@@ -4495,12 +4618,17 @@
     }
   }
 
-  function startAssistant(thread) {
-    thread.messages.push({ role: 'assistant', content: '', streaming: true });
+  function startAssistant(thread, opts = {}) {
+    thread.messages.push({
+      role: 'assistant',
+      content: '',
+      streaming: true,
+      ...(opts.compare ? { candidate: true } : {}),
+    });
     touch(thread);
     state.stickToBottom = true;
     renderAll();
-    return runAssistantStream(thread);
+    return runAssistantStream(thread, opts);
   }
 
   async function compressImageForUpload(file) {
@@ -4844,7 +4972,7 @@
     }
     const thread = ensureActiveThread();
     ensureThreadAccountConfigDir(thread);
-    if (isBusy(thread)) return;
+    if (isBusy(thread) || warnPendingPick(thread)) return;
     const msg = {
       role: 'user',
       content: clean,
@@ -4908,6 +5036,28 @@
     void startAssistant(thread);
   }
 
+  /** Re-ask with user prompts only (no earlier replies) and keep the answers side by side until one is picked. */
+  function compareReply() {
+    const thread = activeThread();
+    if (!thread || isBusy(thread)) return;
+    if (!activeAccountConfigDir()) {
+      toast('No Cursor account — sign in from the dashboard');
+      return;
+    }
+    ensureThreadAccountConfigDir(thread);
+    const last = thread.messages[thread.messages.length - 1];
+    if (last?.role !== 'assistant' || last.streaming) return;
+    if (last.error && last.candidate) thread.messages.pop(); // retry a failed option
+    else if (last.error) return;
+    else last.candidate = true;
+    // Another option reopens the choice for this group.
+    for (const g of candidateGroups(thread)) {
+      if (g.includes(last)) for (const m of g) delete m.picked;
+    }
+    if (!thread.messages.some(m => m.role === 'user')) return;
+    void startAssistant(thread, { compare: true });
+  }
+
   async function stopGenerating() {
     const t = activeThread();
     if (!t) return;
@@ -4935,6 +5085,7 @@
     if (!input || isBusy()) return;
     const text = input.value.trim();
     if (!text && !state.pendingAttachments.length) return;
+    if (warnPendingPick(activeThread())) return;
     input.value = '';
     autoResizeInput(input);
     void submitUserMessage(text);

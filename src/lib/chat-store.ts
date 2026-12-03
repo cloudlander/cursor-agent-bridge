@@ -41,6 +41,10 @@ export type ChatMessage = {
   thinkMs?: number;
   /** Provider/model:mode this assistant turn ran with, e.g. `Claude/sonnet-high:plan`. */
   runInfo?: string;
+  /** Assistant reply that belongs to a compare group (consecutive candidates after one prompt). */
+  candidate?: boolean;
+  /** The option of a compare group the conversation continues with; unpicked options stay stored but are not sent as history. */
+  picked?: boolean;
   error?: boolean;
   /** Human-readable failure reason when `error` is set (content may still hold a partial reply). */
   errorDetail?: string;
@@ -1071,6 +1075,8 @@ export async function saveWebThreads(
 export type WebThreadSyncMessage = {
   role: string;
   content?: unknown;
+  candidate?: boolean;
+  picked?: boolean;
   attachments?: Array<{
     name?: string;
     mimeType?: string;
@@ -1175,7 +1181,15 @@ export function webThreadMessagesFromApiBody(
       const role = m.role as "user" | "assistant";
       const content = extractMessageTextForStore(m);
       const attachments = normalizeStoredAttachments(m.attachments);
-      return { role, content: content.trim(), attachments, ts: now };
+      return {
+        role,
+        content: content.trim(),
+        attachments,
+        ts: now,
+        ...(role === "assistant" && m.candidate === true
+          ? { candidate: true, ...(m.picked === true ? { picked: true } : {}) }
+          : {}),
+      };
     })
     .filter((m) => m.content || m.attachments?.length);
 }
@@ -1189,6 +1203,8 @@ export async function syncWebThreadFromChatRequest(
     mode?: string;
     messages: WebThreadSyncMessage[];
     workspaceId?: string;
+    /** Add a candidate placeholder for the compare reply about to stream. */
+    compare?: boolean;
   },
 ): Promise<void> {
   await ensureMigrated(config);
@@ -1235,6 +1251,7 @@ export async function syncWebThreadFromChatRequest(
         ...(typeof prev?.durationMs === "number" ? { durationMs: prev.durationMs } : {}),
         ...(typeof prev?.thinkMs === "number" ? { thinkMs: prev.thinkMs } : {}),
         ...(prev?.runInfo ? { runInfo: prev.runInfo } : {}),
+        ...(m.candidate ? { candidate: true, ...(m.picked ? { picked: true } : {}) } : {}),
         ...(attachments?.length ? { attachments } : {}),
       };
     });
@@ -1244,7 +1261,15 @@ export async function syncWebThreadFromChatRequest(
       .find((m) => m.role === "assistant" && m.streaming);
 
     thread.messages = chatMessages.slice(-MAX_STORED_MESSAGES);
-    if (streamingAssistant) {
+    if (opts.compare) {
+      thread.messages.push({
+        role: "assistant",
+        content: "",
+        streaming: true,
+        candidate: true,
+        ts: now,
+      });
+    } else if (streamingAssistant) {
       const last = thread.messages[thread.messages.length - 1];
       if (last?.role !== "assistant" || !last.streaming) {
         thread.messages.push(streamingAssistant);
