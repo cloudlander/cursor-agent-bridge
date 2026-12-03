@@ -37,7 +37,7 @@ import { normalizeAssistantReplyText } from "../assistant-text-dedupe.js";
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveClaudeModel } from "../claude-model.js";
-import { getProvider } from "../providers/registry.js";
+import { getProvider, providerForConfigDir } from "../providers/registry.js";
 import { UnsupportedModeError } from "../providers/types.js";
 import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
 import { resolveRequestMode } from "../resolve-mode.js";
@@ -781,6 +781,7 @@ export async function handleAnthropicMessages(
                 remoteAddress,
                 code,
                 stderrOut,
+                providerForConfigDir(configDir).label,
               );
               writeEvent({
                 type: "error",
@@ -910,6 +911,7 @@ export async function handleAnthropicMessages(
             remoteAddress,
             code,
             stderrOut,
+            providerForConfigDir(configDir).label,
           );
         } else {
           reportRequestSuccess(configDir, latencyMs);
@@ -968,6 +970,7 @@ export async function handleAnthropicMessages(
       remoteAddress,
       out.code,
       out.stderr,
+      providerForConfigDir(configDir).label,
     );
     json(res, 500, {
       error: { type: "api_error", message: errMsg, code: "cursor_cli_error" },

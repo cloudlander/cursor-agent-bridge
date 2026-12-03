@@ -251,9 +251,10 @@ export function logAgentError(
   remoteAddress: string,
   exitCode: number,
   stderr: string,
+  providerLabel: string,
   reason?: string,
 ): string {
-  const errMsg = `Cursor CLI failed (exit ${exitCode}): ${stderr.trim()}`;
+  const errMsg = `${providerLabel} failed (exit ${exitCode}): ${stderr.trim()}`;
   console.error(`[${new Date().toISOString()}] Agent error: ${errMsg}`);
   try {
     const truncated = stderr.trim().slice(0, 200).replace(/\n/g, " ");
@@ -266,6 +267,6 @@ export function logAgentError(
   }
   return (
     reason?.trim() ||
-    `The Cursor agent process exited with code ${exitCode}. See server logs for details.`
+    `The ${providerLabel} agent process exited with code ${exitCode}. See server logs for details.`
   );
 }

@@ -1083,6 +1083,7 @@ export async function handleChatCompletions(
               remoteAddress,
               code,
               stderrOut,
+              providerForConfigDir(configDir).label,
             );
             finishWeb({ ok: false, error: publicMsg });
             if (!res.writableEnded) {
@@ -1296,6 +1297,7 @@ export async function handleChatCompletions(
             remoteAddress,
             code,
             stderrOut,
+            providerForConfigDir(configDir).label,
           );
           finishWeb({ ok: false, error: publicMsg });
         } else {
@@ -1359,6 +1361,7 @@ export async function handleChatCompletions(
       remoteAddress,
       out.code,
       out.stderr,
+      providerForConfigDir(configDir).label,
     );
     json(res, 500, {
       error: { message: errMsg, code: "cursor_cli_error" },

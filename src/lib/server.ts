@@ -5,6 +5,7 @@ import * as https from "node:https";
 import type { BridgeConfig } from "./config.js";
 import { formatInboundAuthStartupLog } from "./env.js";
 import { createRequestListener } from "./request-listener.js";
+import { registerLiveConfig, unregisterLiveConfig } from "./runtime-config.js";
 import { initAccountPool } from "./account-pool.js";
 import {
   loadAuthKeepaliveOptions,
@@ -253,6 +254,7 @@ function logListenBanner(opts: BridgeServerOptions): void {
 async function startSingleServer(opts: BridgeServerOptions): Promise<BridgeHttpServer> {
   const { config } = opts;
   registerBridgeAppSegment(config.appSegment);
+  registerLiveConfig(config);
 
   const toolSessions = new ToolSessionRegistry();
   const handleRequest = createRequestListener(opts, { toolSessions });
@@ -288,6 +290,7 @@ async function startSingleServer(opts: BridgeServerOptions): Promise<BridgeHttpS
     process.exit(1);
   });
   server.once("close", () => {
+    unregisterLiveConfig(config);
     void toolSessions.closeAll();
   });
 

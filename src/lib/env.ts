@@ -140,7 +140,10 @@ const CONTEXT_EXTRA_MAX = 400;
 
 /** Optional multiline operator notes for the bridge preamble (no secrets). */
 function envContextExtra(env: EnvSource): string | undefined {
-  const raw = firstDefined(env, ["CURSOR_BRIDGE_CONTEXT_EXTRA"]);
+  return normalizeContextExtra(firstDefined(env, ["CURSOR_BRIDGE_CONTEXT_EXTRA"]));
+}
+
+export function normalizeContextExtra(raw: string | undefined): string | undefined {
   if (raw == null) return undefined;
   const noNul = String(raw).replace(/\0/g, "");
   const trimmed = noNul.trim();
@@ -149,7 +152,7 @@ function envContextExtra(env: EnvSource): string | undefined {
   return `${trimmed.slice(0, CONTEXT_EXTRA_MAX - 1)}…`;
 }
 
-function normalizeModelId(raw: string | undefined): string {
+export function normalizeModelId(raw: string | undefined): string {
   if (!raw) return "default";
   const parts = raw.split("/");
   return parts[parts.length - 1] || "default";

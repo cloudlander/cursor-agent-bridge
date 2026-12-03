@@ -394,6 +394,56 @@
     body.replaceChildren(content, pager, dir);
   }
 
+  async function patchConfig(patch) {
+    try {
+      const r = await fetch(
+        typeof bridgePath === 'function' ? bridgePath('/api/config') : '/api/config',
+        {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(patch),
+        },
+      );
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || `${r.status} ${r.statusText}`);
+      toast(`Applied ${data.changed.join(', ')} (next agent run)`, 'ok');
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+    await refreshConfig();
+  }
+
+  // Dashboard row key -> live setting key (the preamble note's value is never sent to the browser).
+  const CONFIG_ROW_SETTING = { contextExtraConfigured: 'contextExtra' };
+
+  function configEditor(setting, v) {
+    if (typeof v === 'boolean' && setting !== 'contextExtra') {
+      const attrs = { type: 'checkbox', onchange: (ev) => patchConfig({ [setting]: ev.target.checked }) };
+      if (v) attrs.checked = 'checked';
+      return el('input', attrs);
+    }
+    if (setting === 'mode') {
+      return el('select', { onchange: (ev) => patchConfig({ mode: ev.target.value }) },
+        ...['agent', 'ask', 'plan'].map(m =>
+          el('option', m === v ? { value: m, selected: 'selected' } : { value: m }, m)));
+    }
+    const isNum = setting === 'timeoutMs';
+    const isNote = setting === 'contextExtra';
+    return el('input', {
+      type: isNum ? 'number' : 'text',
+      class: 'config-input mono',
+      value: isNote ? '' : String(v),
+      placeholder: isNote
+        ? (v ? 'set (hidden); type to replace, empty to clear' : 'optional note, max 400 chars')
+        : '',
+      onchange: (ev) => {
+        const raw = ev.target.value;
+        if (isNote && raw === '' && !v) return;
+        patchConfig({ [setting]: isNum ? Number(raw) : raw });
+      },
+    });
+  }
+
   function renderConfig(cfg) {
     const skip = new Set([
       'requiredKey',
@@ -401,20 +451,42 @@
       'mount',
       'publicBase',
       'externalPathname',
+      'liveEditable',
+      'overridden',
     ]);
+    const editable = new Set(cfg.liveEditable || []);
+    const overridden = new Set(cfg.overridden || []);
     const rows = Object.entries(cfg)
       .filter(([k]) => !skip.has(k))
       .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([k, v]) => el('tr', {},
-        el('td', { class: 'mono', style: 'font-size: 12px; color: var(--muted);' }, k),
-        el('td', { class: 'model', style: 'font-size: 12px; word-break: break-word;' },
-          typeof v === 'object' ? JSON.stringify(v) : String(v)),
-      ));
+      .map(([k, v]) => {
+        const setting = CONFIG_ROW_SETTING[k] || k;
+        const live = editable.has(setting);
+        const valueCell = live
+          ? el('div', { style: 'display: flex; gap: 8px; align-items: center;' },
+            configEditor(setting, v),
+            overridden.has(setting)
+              ? el('button', {
+                type: 'button',
+                class: 'btn small',
+                title: 'Drop the dashboard override and use the startup (env) value',
+                onclick: () => patchConfig({ [setting]: null }),
+              }, 'Reset')
+              : null,
+          )
+          : (typeof v === 'object' ? JSON.stringify(v) : String(v));
+        return el('tr', {},
+          el('td', { class: 'mono', style: 'font-size: 12px; color: var(--muted);' }, k),
+          el('td', { class: 'model', style: 'font-size: 12px; word-break: break-word;' }, valueCell),
+        );
+      });
     const tbl = el('table', { class: 'mapping' },
       el('thead', {}, el('tr', {}, el('th', {}, 'Setting'), el('th', {}, 'Value'))),
       el('tbody', {}, ...rows),
     );
-    $('config-body').replaceChildren(tbl);
+    const note = el('p', { class: 'muted-text', style: 'font-size: 11px; margin: 10px 0 0;' },
+      'Editable settings apply to the next Cursor/Claude agent run without a restart and are saved to runtime-config.json next to the sessions log. Reset restores the startup value. Other settings need Restart.');
+    $('config-body').replaceChildren(tbl, note);
   }
 
   function isManagedBridgeAccountDir(configDir) {

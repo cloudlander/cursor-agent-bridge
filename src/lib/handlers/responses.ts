@@ -50,7 +50,7 @@ import {
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveClaudeModel } from "../claude-model.js";
-import { getProvider } from "../providers/registry.js";
+import { getProvider, providerForConfigDir } from "../providers/registry.js";
 import { UnsupportedModeError } from "../providers/types.js";
 import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
 import { resolveRequestMode } from "../resolve-mode.js";
@@ -1097,6 +1097,7 @@ export async function handleResponses(
               remoteAddress,
               code,
               stderrOut,
+              providerForConfigDir(configDir).label,
             );
             writeResponseEvent(res, "error", {
               error: { message: publicMsg, code: "cursor_cli_error" },
@@ -1178,6 +1179,7 @@ export async function handleResponses(
             remoteAddress,
             code,
             stderrOut,
+            providerForConfigDir(configDir).label,
           );
         } else {
           reportRequestSuccess(configDir, latencyMs);
@@ -1236,6 +1238,7 @@ export async function handleResponses(
       remoteAddress,
       out.code,
       out.stderr,
+      providerForConfigDir(configDir).label,
     );
     json(res, 500, {
       error: { message: errMsg, code: "cursor_cli_error" },

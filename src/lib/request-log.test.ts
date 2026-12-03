@@ -53,17 +53,26 @@ describe("logAgentError", () => {
       "127.0.0.1",
       1,
       "token=secret-from-cli",
+      "Cursor CLI",
     );
     expect(message).toBe(
-      "The Cursor agent process exited with code 1. See server logs for details.",
+      "The Cursor CLI agent process exited with code 1. See server logs for details.",
     );
     expect(readFileSync(logPath, "utf8")).toContain("token=secret-from-cli");
+  });
+
+  it("names the Claude Code provider in the client message", () => {
+    expect(
+      logAgentError(logPath, "POST", "/v1/messages", "127.0.0.1", 124, "", "Claude Code"),
+    ).toBe(
+      "The Claude Code agent process exited with code 124. See server logs for details.",
+    );
   });
 
   it("returns the proxy's failure reason when there is one", () => {
     const reason = 'ACP model catalog has no match for "x"';
     expect(
-      logAgentError(logPath, "POST", "/v1/messages", "127.0.0.1", 1, "raw", reason),
+      logAgentError(logPath, "POST", "/v1/messages", "127.0.0.1", 1, "raw", "Cursor CLI", reason),
     ).toBe(reason);
   });
 });

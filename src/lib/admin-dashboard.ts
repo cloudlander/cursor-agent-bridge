@@ -49,6 +49,7 @@ import {
 } from "./upstream-sync.js";
 import { getBridgePublicContext } from "./bridge-request-context.js";
 import { prepareBridgeHtml } from "./bridge-html.js";
+import { handleConfigPatch, liveConfigInfo } from "./runtime-config.js";
 import { publicPath } from "./http-public-path.js";
 import {
   cacheControlForPublicStaticRel,
@@ -306,6 +307,7 @@ function sanitizedBridgeConfig(
     contextPreamble: config.contextPreamble,
     bridgePackageVersion: config.bridgePackageVersion,
     contextExtraConfigured: Boolean(config.contextExtra),
+    ...liveConfigInfo(config),
   };
 }
 
@@ -391,6 +393,7 @@ export function adminDashboardMatches(
   if (workspaceFileMatches(req)) return true;
   if (req.method === "GET" && pathname.startsWith("/api/")) return true;
   if (req.method === "POST" && pathname === "/api/control") return true;
+  if (req.method === "PATCH" && pathname === "/api/config") return true;
   if (req.method === "POST" && pathname === "/api/log/clear") return true;
   if (req.method === "POST" && pathname === "/api/agent/chat") return true;
   if (req.method === "GET" && pathname === "/api/agent-auth") return true;
@@ -553,6 +556,14 @@ export function handleAdminDashboard(
   }
   if (req.method === "GET" && pathname === "/api/config") {
     return json(res, 200, sanitizedBridgeConfig(config, req));
+  }
+  if (req.method === "PATCH" && pathname === "/api/config") {
+    return handleConfigPatch(
+      req,
+      config,
+      (status, body) => json(res, status, body),
+      () => sanitizedBridgeConfig(config, req),
+    );
   }
   if (req.method === "GET" && pathname === "/api/log") {
     const n = Math.min(5000, Math.max(1, Number(q.lines) || 100));

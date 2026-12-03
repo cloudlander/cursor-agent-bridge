@@ -130,6 +130,7 @@ The plist label is **`com.cursor-api-proxy`**. Use **`cursor-api-proxy disable`*
 
 - `GET /`, `GET /wiki`, `GET /static/*`
 - `GET /api/status`, `GET /api/config`, `GET /api/log`, `GET /api/stats`, `GET /api/wiki`
+- `PATCH /api/config` with a JSON object of live settings, no restart: `defaultModel`, `mode`, `force`, `approveMcps`, `strictModel`, `timeoutMs`, `chatOnlyWorkspace`, `maxMode`, `contextPreamble`, `contextExtra`, `verbose`, `workspace` (absolute existing directory). They apply to the next Cursor/Claude agent run (a run already in progress keeps the values it started with) and are saved to `runtime-config.json` next to the sessions log, where they win over the env value on the next start; `null` drops an override (the dashboard **Reset** button). `maxMode` only matters on the legacy non-ACP CLI path. Setting `chatOnlyWorkspace` counts as explicitly set (see `CURSOR_BRIDGE_CHAT_ONLY_WORKSPACE`). `agentBin`, `useAcp`, `host`, `port`, TLS, `multiPort` and the account pool still need a restart. Unauthenticated like the rest of the dashboard.
 - `POST /api/control` with body `{ "action": "start" | "stop" | "restart" | "enable" | "disable" }` — spawns the **`~/.local/bin/cursor-api-proxy`** script in the background (same pattern as the bridge).
 
 ---
