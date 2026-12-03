@@ -378,6 +378,51 @@ describe("syncWebThreadFromChatRequest", () => {
     expect(saved?.ts).toBe(1_700_000_000_000);
   });
 
+  it("keeps earlier replies and adds a streaming candidate on a compare sync", async () => {
+    const config = makeTmpConfig();
+    const threadId = "sync-compare";
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "a1" },
+        { role: "user", content: "q2" },
+        { role: "assistant", content: "a2" },
+      ],
+    });
+    await syncWebThreadFromChatRequest(config, threadId, {
+      compare: true,
+      messages: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "a1" },
+        { role: "user", content: "q2" },
+        { role: "assistant", content: "a2", candidate: true },
+      ],
+    });
+    const store = await readChatStore(config);
+    const msgs = store.threads.find((t) => t.id === threadId)!.messages;
+    expect(msgs.map((m) => m.content)).toEqual(["q1", "a1", "q2", "a2", ""]);
+    expect(msgs.map((m) => !!m.candidate)).toEqual([false, false, false, true, true]);
+    expect(msgs[4]?.streaming).toBe(true);
+  });
+
+  it("keeps unpicked options and the picked flag when the thread is synced", async () => {
+    const config = makeTmpConfig();
+    const threadId = "sync-picked";
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "q1" },
+        { role: "assistant", content: "a1", candidate: true },
+        { role: "assistant", content: "a1b", candidate: true, picked: true },
+        { role: "user", content: "q2" },
+      ],
+    });
+    const store = await readChatStore(config);
+    const msgs = store.threads.find((t) => t.id === threadId)!.messages;
+    expect(msgs.map((m) => m.content)).toEqual(["q1", "a1", "a1b", "q2"]);
+    expect(msgs.map((m) => !!m.picked)).toEqual([false, false, true, false]);
+    expect(msgs.map((m) => !!m.candidate)).toEqual([false, true, true, false]);
+  });
+
   it("names a new web thread from the first user message", async () => {
     const config = makeTmpConfig();
     const threadId = "sync-title";
