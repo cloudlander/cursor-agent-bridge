@@ -358,6 +358,7 @@ describe("syncWebThreadFromChatRequest", () => {
     assistant!.reasoning = "ponder";
     assistant!.durationMs = 4200;
     assistant!.thinkMs = 1500;
+    assistant!.runInfo = "Claude/sonnet:plan";
     assistant!.ts = 1_700_000_000_000;
     await writeChatStore(config, store);
 
@@ -373,6 +374,7 @@ describe("syncWebThreadFromChatRequest", () => {
     expect(saved?.reasoning).toBe("ponder");
     expect(saved?.durationMs).toBe(4200);
     expect(saved?.thinkMs).toBe(1500);
+    expect(saved?.runInfo).toBe("Claude/sonnet:plan");
     expect(saved?.ts).toBe(1_700_000_000_000);
   });
 

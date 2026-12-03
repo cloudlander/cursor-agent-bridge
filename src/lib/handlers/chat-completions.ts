@@ -91,6 +91,7 @@ import {
   appendWebGenerationDelta,
   detachWebChatClient,
   finishWebGeneration,
+  getGeneration,
   startWebGeneration,
   writeGenerationSse,
   type GenerationTurnTiming,
@@ -736,11 +737,14 @@ export async function handleChatCompletions(
     return;
   }
 
+  // A chat may switch provider between turns (the full history is resent each
+  // turn); only a turn that is still running pins its provider.
   if (
     pathname === "/api/agent/chat" &&
     webChatAccountConfigDir &&
     typeof body.threadId === "string" &&
-    body.threadId.trim()
+    body.threadId.trim() &&
+    getGeneration(body.threadId.trim())?.status === "running"
   ) {
     const prior = await webThreadAccountWithHistory(
       config,
@@ -754,7 +758,7 @@ export async function handleChatCompletions(
     ) {
       json(res, 409, {
         error: {
-          message: `This chat already ran on ${providerForConfigDir(prior).label}; start a new chat to use ${accountProvider.label}`,
+          message: `This chat is still running on ${providerForConfigDir(prior).label}; wait for it to finish before switching to ${accountProvider.label}`,
           code: "provider_locked",
           type: "invalid_request_error",
         },
@@ -980,7 +984,11 @@ export async function handleChatCompletions(
         messages: webSyncMessages,
         workspaceId,
       }).catch(() => undefined);
-      const reg = startWebGeneration(config, webThreadId, workspaceId);
+      // The Chat page sends the label it showed the user; fall back to the resolved values.
+      const runInfo =
+        (typeof body.runInfo === "string" && body.runInfo.trim().slice(0, 120)) ||
+        `${accountProvider.id === "claude" ? "Claude" : "Cursor"}/${displayModel || "default"}:${mode}`;
+      const reg = startWebGeneration(config, webThreadId, workspaceId, runInfo);
       if (reg.existed) {
         writeGenerationSse(res, webThreadId);
         return;

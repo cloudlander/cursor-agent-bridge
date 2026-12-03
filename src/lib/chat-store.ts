@@ -39,6 +39,8 @@ export type ChatMessage = {
   durationMs?: number;
   /** Time from the first reasoning token until the answer starts (or the turn ends). */
   thinkMs?: number;
+  /** Provider/model:mode this assistant turn ran with, e.g. `Claude/sonnet-high:plan`. */
+  runInfo?: string;
   error?: boolean;
   /** Human-readable failure reason when `error` is set (content may still hold a partial reply). */
   errorDetail?: string;
@@ -904,6 +906,7 @@ export async function updateWebThreadAssistantProgress(
     reasoning?: string;
     streaming?: boolean;
     error?: boolean;
+    runInfo?: string;
   },
   workspaceId?: string,
 ): Promise<void> {
@@ -913,6 +916,7 @@ export async function updateWebThreadAssistantProgress(
       msg = { role: "assistant", content: "", streaming: true };
       thread.messages.push(msg);
     }
+    if (update.runInfo) msg.runInfo = update.runInfo;
     if (update.content !== undefined) msg.content = update.content;
     if (update.reasoning !== undefined) msg.reasoning = update.reasoning;
     if (update.streaming !== undefined) msg.streaming = update.streaming;
@@ -942,6 +946,7 @@ export async function finalizeWebThreadAssistant(
     error?: string;
     durationMs?: number;
     thinkMs?: number;
+    runInfo?: string;
   },
   workspaceId?: string,
 ): Promise<void> {
@@ -959,6 +964,7 @@ export async function finalizeWebThreadAssistant(
     else delete msg.errorDetail;
     msg.ts = Date.now();
     if (typeof update.durationMs === "number") msg.durationMs = update.durationMs;
+    if (update.runInfo) msg.runInfo = update.runInfo;
     if (typeof update.thinkMs === "number") msg.thinkMs = update.thinkMs;
     else delete msg.thinkMs;
     thread.updatedAt = Date.now();
@@ -1006,6 +1012,7 @@ function withPreservedAssistantTiming(
       ...m,
       durationMs: donor.durationMs,
       ...(typeof donor.thinkMs === "number" ? { thinkMs: donor.thinkMs } : {}),
+      ...(!m.runInfo && donor.runInfo ? { runInfo: donor.runInfo } : {}),
       ...(typeof m.ts !== "number" && typeof donor.ts === "number" ? { ts: donor.ts } : {}),
     };
   });
@@ -1227,6 +1234,7 @@ export async function syncWebThreadFromChatRequest(
         ...(prev?.reasoning ? { reasoning: prev.reasoning } : {}),
         ...(typeof prev?.durationMs === "number" ? { durationMs: prev.durationMs } : {}),
         ...(typeof prev?.thinkMs === "number" ? { thinkMs: prev.thinkMs } : {}),
+        ...(prev?.runInfo ? { runInfo: prev.runInfo } : {}),
         ...(attachments?.length ? { attachments } : {}),
       };
     });

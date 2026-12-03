@@ -68,11 +68,21 @@ export type HandleModelsOpts = {
   includeClaude?: boolean;
 };
 
+/**
+ * First enabled Cursor account. The host CLI login is adopted into the pool as an
+ * account, so catalogs never need the global CLI environment; `undefined` only when
+ * the pool has no enabled Cursor account.
+ */
+function defaultCursorAccountDir(): string | undefined {
+  return listAccountConfigDirs("cursor")[0];
+}
+
 export async function getCachedCursorModels(
   config: BridgeConfig,
   modelCacheRef: ModelCacheRef,
-  configDir?: string,
+  requestedConfigDir?: string,
 ): Promise<CursorCliModel[]> {
+  const configDir = requestedConfigDir ?? defaultCursorAccountDir();
   const bucket = bucketFor(modelCacheRef, configDir);
   const now = Date.now();
   if (!bucket.current || now - bucket.current.at > MODEL_CACHE_TTL_MS) {
@@ -151,7 +161,15 @@ export async function handleModels(
     includeClaude,
   } = opts;
   const provider = providerForConfigDir(configDir);
-  let models = await getCachedCursorModels(config, modelCacheRef, configDir);
+  const catalogDir = configDir ?? defaultCursorAccountDir();
+  let models: CursorCliModel[];
+  try {
+    models = await getCachedCursorModels(config, modelCacheRef, catalogDir);
+  } catch (err) {
+    // A Claude-only deployment has no usable Cursor catalog; still list `claude/<id>`.
+    if (!includeClaude) throw err;
+    models = [];
+  }
   if (provider.id === "claude") {
     json(res, 200, {
       object: "list",
@@ -183,7 +201,7 @@ export async function handleModels(
         config,
         config.workspace,
         acpModelCacheRef,
-        configDir,
+        catalogDir,
       );
       models = filterCliModelsForAcpCatalog(models, acpModels);
     } catch {

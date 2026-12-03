@@ -3368,6 +3368,9 @@
         renderMessages();
       }));
     }
+    if (!isUser && m.runInfo && !m.streaming) {
+      actions.appendChild(el('span', { class: 'chat-msg-run', title: 'Provider/model:mode' }, m.runInfo));
+    }
     if (m.content && !m.streaming) {
       actions.appendChild(actionBtn('Copy', 'Copy message', async e => {
         flash(e.currentTarget, (await copyText(m.content)) ? 'Copied' : 'Failed');
@@ -3586,13 +3589,43 @@
     }
   }
 
-  /** Provider a thread with messages is bound to; unset while the thread is empty. */
+  /**
+   * Provider the thread is pinned to while a turn is running; unset when idle,
+   * since every turn resends the history and may run on either provider.
+   */
   function threadProviderLock() {
     const thread = activeThread();
-    if (!thread || !thread.messages.some(m => !m.streaming && messageHasPayload(m))) return '';
+    if (!thread || !(isBusy(thread) || thread.messages.some(m => m.streaming))) return '';
     const dir = thread.accountConfigDir;
     const acc = dir ? accountRows().find(a => a.configDir === dir) : null;
     return acc ? (acc.provider || 'cursor') : '';
+  }
+
+  /** Re-apply the running-turn lock to the account options without rebuilding them. */
+  function syncProviderLock() {
+    const sel = $('chat-account');
+    if (!sel) return;
+    const lockedProvider = threadProviderLock();
+    for (const opt of sel.options) {
+      const acc = accountRows().find(a => a.configDir === opt.value);
+      if (!acc) continue;
+      const locked = !!lockedProvider && (acc.provider || 'cursor') !== lockedProvider;
+      opt.disabled = locked;
+      opt.title = locked
+        ? `Wait for the current reply to finish to use ${providerLabel(acc.provider)}`
+        : `${acc.email || acc.name || ''} · ${accountUsageLabel(acc)}`;
+    }
+  }
+
+  function providerLabel(provider) {
+    return provider === 'claude' ? 'Claude' : 'Cursor';
+  }
+
+  /** "Provider/model:mode" for a turn started now, e.g. Claude/sonnet-high:plan. */
+  function currentRunInfo(thread) {
+    const acc = selectedAccountRow();
+    if (!thread || !acc) return '';
+    return `${providerLabel(acc.provider)}/${thread.model || 'default'}:${effectiveThreadMode(thread)}`;
   }
 
   function renderAccountOptions() {
@@ -3606,19 +3639,10 @@
       updateAccountVisible();
       return;
     }
-    const lockedProvider = threadProviderLock();
     sel.replaceChildren(
-      ...rows.map(acc => {
-        const locked = lockedProvider && (acc.provider || 'cursor') !== lockedProvider;
-        return el('option', {
-          value: acc.configDir,
-          disabled: locked,
-          title: locked
-            ? `Start a new chat to use ${acc.provider === 'claude' ? 'Claude Code' : 'Cursor'}`
-            : `${acc.email || acc.name || ''} · ${accountUsageLabel(acc)}`,
-        }, accountOptionLabel(acc));
-      }),
+      ...rows.map(acc => el('option', { value: acc.configDir }, accountOptionLabel(acc))),
     );
+    syncProviderLock();
     if (picked && rows.some(a => a.configDir === picked)) sel.value = picked;
     else if (rows[0]) sel.value = rows[0].configDir;
     sel.disabled = rows.length <= 1;
@@ -3718,6 +3742,7 @@
 
   function renderComposerState() {
     syncActiveFilterButton();
+    syncProviderLock();
     const busy = isBusy();
     const readOnly = isReadOnlySession();
     const noAccount = !accountRows().length;
@@ -4065,6 +4090,8 @@
     };
     const accountDir = thread.accountConfigDir || activeAccountConfigDir();
     payload.accountConfigDir = accountDir || '';
+    const runInfo = currentRunInfo(thread);
+    if (runInfo) payload.runInfo = runInfo;
     return payload;
   }
 
@@ -4306,6 +4333,8 @@
   /** Streams an assistant reply for `thread` (last message must be the pending assistant). */
   async function runAssistantStream(thread) {
     const msg = thread.messages[thread.messages.length - 1];
+    const runInfo = currentRunInfo(thread);
+    if (runInfo) msg.runInfo = runInfo;
     const ac = new AbortController();
     state.streams.set(thread.id, ac);
     state.stickToBottom = true;
@@ -5140,7 +5169,14 @@
     $('chat-account')?.addEventListener('change', e => {
       if (isReadOnlySession() || e.target.disabled) return;
       const t = ensureActiveThread();
+      const before = accountRows().find(a => a.configDir === t.accountConfigDir);
+      const after = accountRows().find(a => a.configDir === e.target.value);
       t.accountConfigDir = e.target.value;
+      // Model ids differ per provider; fall back to the new account's default.
+      // The history is resent on the next turn, so the context carries over.
+      if (before && after && (before.provider || 'cursor') !== (after.provider || 'cursor')) {
+        t.model = '';
+      }
       markThreadDirty(t.id);
       updateAccountVisible();
       void loadModels(t.accountConfigDir, { showProgress: true });

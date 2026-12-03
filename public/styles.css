@@ -2961,6 +2961,7 @@ body.chat-right-panel-dragging * {
 .chat-suggestion-icon { flex-shrink: 0; }
 
 /* ───── messages ───── */
+.chat-msg-run { font-size: 11px; color: var(--dim); align-self: center; margin-right: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: default; }
 .chat-msg-time { font-size: 11px; color: var(--dim); align-self: center; margin-left: 4px; font-variant-numeric: tabular-nums; cursor: default; }
 .chat-msg-actions { opacity: 0; }
 .chat-msg:hover .chat-msg-actions { opacity: 1; }
