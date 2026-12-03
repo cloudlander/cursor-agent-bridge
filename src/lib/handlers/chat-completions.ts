@@ -47,6 +47,8 @@ import {
 import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
 import { UnsupportedModeError } from "../providers/types.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
+import { classifyWorkspaceFile, resolveWorkspaceFilePath } from "../workspace-file.js";
+import { createWorkspacePathRewriter } from "../workspace-path-rewrite.js";
 import { buildBridgeContextPreamble, BRIDGE_AGENT_PROMPT_SEPARATOR } from "../bridge-context-preamble.js";
 import { sanitizeMessages } from "../sanitize.js";
 import { normalizeAssistantReplyText } from "../assistant-text-dedupe.js";
@@ -1017,15 +1019,31 @@ export async function handleChatCompletions(
       created,
       model: displayModel,
     });
-    const writeContentDelta = (delta: string) => {
+    // Web chat only: hide server path prefixes and link files to the b64 download route.
+    const pathRewriter = fromWebChat
+      ? createWorkspacePathRewriter({
+          workspaceDir,
+          bridgeWorkspace: config.workspace,
+          canServe: (full) => {
+            const resolved = resolveWorkspaceFilePath(full, config);
+            return !!resolved && classifyWorkspaceFile(resolved, config) !== null;
+          },
+        })
+      : null;
+    const emitContent = (delta: string) => {
+      if (!delta) return;
       chunkWriter.write(delta);
       if (webThreadId) appendWebGenerationDelta(webThreadId, { content: delta });
+    };
+    const writeContentDelta = (delta: string) => {
+      emitContent(pathRewriter ? pathRewriter.push(delta) : delta);
     };
     const writeReasoningDelta = (delta: string) => {
       chunkWriter.writeReasoning(delta);
       if (webThreadId) appendWebGenerationDelta(webThreadId, { reasoning: delta });
     };
     const finishWeb = (outcome: { ok: true } | { ok: false; error: string }) => {
+      if (pathRewriter) emitContent(pathRewriter.flush());
       if (!webThreadId) return;
       writeBridgeTurnTiming(res, finishWebGeneration(webThreadId, outcome));
     };

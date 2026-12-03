@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { AcpPromptBlock } from "./acp-client.js";
+import { decodeWorkspaceFileToken } from "./workspace-path-rewrite.js";
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 export const UPLOADS_DIR = ".cursor-api-proxy/uploads";
@@ -224,7 +225,12 @@ export function collectReferencedManagedPaths(
         }
       }
       const content = msg?.content;
-      if (typeof content !== "string" || !content.includes(".cursor-api-proxy")) continue;
+      if (
+        typeof content !== "string" ||
+        !(content.includes(".cursor-api-proxy") || content.includes("/api/workspace-file"))
+      ) {
+        continue;
+      }
       for (const m of content.matchAll(/\.cursor-api-proxy\/(?:uploads|outputs)\/[^\s)\]"']+/g)) {
         addPath(m[0].replace(/\//g, path.sep));
       }
@@ -234,6 +240,10 @@ export function collectReferencedManagedPaths(
         } catch {
           /* skip */
         }
+      }
+      for (const m of content.matchAll(/\/api\/workspace-file\/b64\/([A-Za-z0-9_-]+)/g)) {
+        const decoded = decodeWorkspaceFileToken(m[1]);
+        if (decoded) addPath(decoded);
       }
       if (content.includes(managedMarker)) {
         for (const m of content.matchAll(

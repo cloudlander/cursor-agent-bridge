@@ -266,6 +266,8 @@
   /** Map agent filesystem paths to the proxy file endpoint. */
   function toWorkspaceFileUrl(raw) {
     const p = String(raw || '').trim();
+    const b64At = p.indexOf('/api/workspace-file/b64/');
+    if (b64At >= 0) return b64At === 0 && typeof bridgePath === "function" ? bridgePath(p) : p;
     if (!p || /^https?:\/\//i.test(p) || p.startsWith('/api/workspace-file')) return p;
     if (/^data:image\//i.test(p)) return p;
     let path = p;
@@ -281,6 +283,26 @@
       return typeof bridgePath === "function" ? bridgePath(q) : q;
     }
     return p;
+  }
+
+  /** 'video' | 'audio' for media links (b64 URLs carry kind=, plain paths use the extension). */
+  function mediaKindOf(raw) {
+    const p = String(raw || '').trim();
+    const k = /[?&]kind=(video|audio)\b/.exec(p);
+    if (k) return k[1];
+    if (p.includes('/api/workspace-file/b64/')) return '';
+    let target = p;
+    const q = /[?&]path=([^&#]+)/.exec(p);
+    if (q) {
+      try {
+        target = decodeURIComponent(q[1]);
+      } catch {
+        return '';
+      }
+    }
+    const m = /\.(mp4|webm|mov|ogv|mp3|wav|ogg|m4a)(?:[?#].*)?$/i.exec(target);
+    if (!m) return '';
+    return /^(mp3|wav|ogg|m4a)$/i.test(m[1]) ? 'audio' : 'video';
   }
 
   function isLocalFilesystemPath(raw) {
@@ -670,6 +692,15 @@
           const src = toWorkspaceFileUrl(href);
           const alt = escapeHtml(text || '');
           const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+          const media = mediaKindOf(href);
+          if (media) {
+            const playSrc =
+              src.includes('/api/workspace-file') && !/[?&]inline=1\b/.test(src)
+                ? `${src}${src.includes('?') ? '&' : '?'}inline=1`
+                : src;
+            const attrs = media === 'video' ? ' playsinline' : '';
+            return `<${media} class="chat-media" controls preload="metadata"${attrs} src="${escapeHtml(playSrc)}"${titleAttr}></${media}>`;
+          }
           return `<img src="${escapeHtml(src)}" alt="${alt}"${titleAttr}>`;
         },
         link(href, title, text) {
@@ -677,10 +708,11 @@
           const mapped = isLocalFilesystemPath(raw)
             ? workspaceDownloadUrl(raw)
             : toWorkspaceFileUrl(raw);
-          const label = escapeHtml(text || pathBasename(raw) || 'Download');
+          // marked passes `text` already rendered as HTML (escaped, may contain <code>).
+          const label = text || escapeHtml(pathBasename(raw) || 'Download');
           const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
           const cls =
-            mapped.startsWith('/api/workspace-file') && mapped.includes('download=1')
+            mapped.includes('/api/workspace-file') && mapped.includes('download=1')
               ? ' class="chat-workspace-download"'
               : '';
           return `<a href="${escapeHtml(mapped)}"${cls}${titleAttr}>${label}</a>`;

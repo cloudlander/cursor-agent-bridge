@@ -15,6 +15,8 @@ import {
   type WebChatThread,
 } from "./chat-store.js";
 import { getGeneration } from "./web-chat-generation.js";
+import { isSensitiveWorkspacePath } from "./workspace-file.js";
+import { decodeWorkspaceFileToken } from "./workspace-path-rewrite.js";
 import {
   AGENTS_MD_NAME,
   getWorkspace,
@@ -152,6 +154,45 @@ export type MoveChatResult = {
   movedNamedEntries: number;
 };
 
+/**
+ * Existing files under the chat's own workspace that its messages link via
+ * `/api/workspace-file/b64/<token>`, minus files other chats still reference.
+ */
+function b64DownloadFiles(
+  thread: WebChatThread,
+  otherThreads: WebChatThread[],
+  workspaceDir: string,
+): string[] {
+  const tokens = new Set<string>();
+  for (const m of JSON.stringify(thread).matchAll(/\/api\/workspace-file\/b64\/([A-Za-z0-9_-]+)/g)) {
+    tokens.add(m[1]);
+  }
+  if (tokens.size === 0) return [];
+  const shared = collectReferencedManagedPaths(otherThreads, workspaceDir);
+  const files = new Set<string>();
+  for (const token of tokens) {
+    const decoded = decodeWorkspaceFileToken(token);
+    if (!decoded || !path.isAbsolute(decoded)) continue;
+    let real: string;
+    try {
+      real = fs.realpathSync(decoded);
+      if (!fs.statSync(real).isFile()) continue;
+    } catch {
+      continue;
+    }
+    if (
+      !isInside(workspaceDir, real) ||
+      real === path.join(workspaceDir, AGENTS_MD_NAME) ||
+      isSensitiveWorkspacePath(real) ||
+      shared.has(real)
+    ) {
+      continue;
+    }
+    files.add(real);
+  }
+  return [...files];
+}
+
 /** Delete a web chat plus workspace files/directories named after it. */
 export async function deleteChatWithFiles(
   config: BridgeConfig,
@@ -176,7 +217,13 @@ export async function deleteChatWithFiles(
       thread,
       store.threads.filter((t) => t.id !== id),
     );
+    const downloadFiles = b64DownloadFiles(
+      thread,
+      store.threads.filter((t) => t.id !== id),
+      realOrResolved(workspaceDir),
+    );
     if (!(await deleteWebThread(config, id, record.id))) return false;
+    for (const file of downloadFiles) fs.rmSync(file, { force: true });
     for (const entry of entries) fs.rmSync(entry, { recursive: true, force: true });
     return true;
   }

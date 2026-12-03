@@ -8,6 +8,7 @@ import { resetMaxUploadBytesCacheForTests } from "./chat-attachments.js";
 import type { BridgeConfig } from "./config.js";
 import { createRequestListener } from "./request-listener.js";
 import type { ToolSessionRegistry } from "./tool-session-registry.js";
+import { encodeWorkspaceFileToken } from "./workspace-path-rewrite.js";
 
 const tmpDirs: string[] = [];
 
@@ -415,6 +416,69 @@ describe("chat API", () => {
       expect(del.status).toBe(200);
       expect(fs.existsSync(path.join(dir, "Other.md"))).toBe(false);
       expect(fs.existsSync(path.join(dir, "report.md"))).toBe(true);
+    } finally {
+      process.env.HOME = prevHome;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("deletes files linked by b64 tokens when the chat is deleted", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-b64-"));
+    tmpDirs.push(dir);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "chat-b64-out-"));
+    tmpDirs.push(outside);
+    const isolatedHome = path.join(dir, "home");
+    fs.mkdirSync(isolatedHome, { recursive: true });
+    const prevHome = process.env.HOME;
+    process.env.HOME = isolatedHome;
+    const config = testConfig(dir);
+    const toolSessions = { closeAll: async () => undefined } as ToolSessionRegistry;
+    const server = http.createServer(
+      createRequestListener({ version: "test", config }, { toolSessions }),
+    );
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const port = (server.address() as { port: number }).port;
+
+    try {
+      const real = (p: string) =>
+        fs.existsSync(p) ? fs.realpathSync(p) : path.join(fs.realpathSync(path.dirname(p)), path.basename(p));
+      const mine = path.join(dir, "mine.pdf");
+      const shared = path.join(dir, "shared.pdf");
+      const env = path.join(dir, ".env");
+      const away = path.join(outside, "away.pdf");
+      for (const f of [mine, shared, env, away]) fs.writeFileSync(f, "x");
+      const link = (f: string) =>
+        `[f](/api/workspace-file/b64/${encodeWorkspaceFileToken(real(f))}?download=1)`;
+      const mk = (id: string, content: string) => ({
+        id,
+        source: "web",
+        title: id,
+        pinned: false,
+        createdAt: 1,
+        updatedAt: 2,
+        model: "",
+        mode: "agent",
+        messages: [{ role: "assistant", content }],
+      });
+      await fetchJson(port, "/api/chat/threads", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          activeId: "t1",
+          threads: [
+            mk("t1", [mine, shared, env, away, path.join(dir, "gone.pdf")].map(link).join(" ")),
+            mk("t2", link(shared)),
+          ],
+        }),
+      });
+      const del = await fetchJson(port, "/api/chat/threads/t1?workspaceId=default", {
+        method: "DELETE",
+      });
+      expect(del.status).toBe(200);
+      expect(fs.existsSync(mine)).toBe(false);
+      expect(fs.existsSync(shared)).toBe(true);
+      expect(fs.existsSync(env)).toBe(true);
+      expect(fs.existsSync(away)).toBe(true);
     } finally {
       process.env.HOME = prevHome;
       await new Promise<void>((resolve) => server.close(() => resolve()));

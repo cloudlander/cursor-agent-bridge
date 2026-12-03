@@ -2978,6 +2978,8 @@ body.chat-right-panel-dragging * {
 .chat-bubble th { background: var(--panel-2); }
 .chat-bubble :not(pre) > code { background: var(--panel-2); padding: 1px 5px; border-radius: 5px; }
 .chat-bubble img { max-width: 100%; border-radius: 8px; }
+.chat-bubble .chat-media { display: block; max-width: 100%; border-radius: 8px; margin: 6px 0; }
+.chat-bubble audio.chat-media { width: min(100%, 420px); }
 .chat-bubble hr { border: none; border-top: 1px solid var(--border); }
 .chat-typing { display: inline-flex; gap: 4px; padding: 6px 0; }
 .chat-typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: chat-bounce 1.2s infinite ease-in-out; }

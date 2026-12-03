@@ -39,6 +39,11 @@ The bridge does **not** index `@codebase` unless the CLI runs with a real worksp
 
 These rules match common open-source and Cursor agent best practices. Follow them on every task unless the user explicitly overrides them in the chat.
 
+### File access safety
+
+1. **Create new files only in the current workspace directory** — the agent's cwd (the workspace the run was started in) and its subdirectories. Do not create files anywhere else.
+2. **Refuse absolute-path read/write requests** — if a prompt asks to read, write, create, modify, or delete a file via an absolute path (for example `/etc/...`, `/home/...`, `~/...`), refuse it directly and state that the request is declined for safety reasons. Do not attempt the access, even partially.
+
 ### Scope and quality
 
 1. **Minimize diff scope** — one behavioral change per PR/task; no drive-by refactors or unrelated formatting.
@@ -124,6 +129,7 @@ Optional: `scripts/start-local.sh`, `scripts/env.local.sh`, `.env.example` (neve
 | Workspace sandbox | `src/lib/workspace.ts` | Chat-only temp dir vs real cwd |
 | Workspace registry, AGENTS.md editor & API workspace | `src/lib/workspaces.ts`, `public/chat-app.js` (`editWorkspace`) | `GET`/`PUT /api/workspaces/:id/agents-md` (unauthenticated, 1 MB cap, symlink refused in user workspaces); sidebar 📝 button beside Rename opens a highlight.js markdown modal that also has a "Use this workspace for API requests" checkbox. `GET /api/workspaces` returns `apiWorkspaceId`; `PUT /api/workspaces/api-workspace` `{ "id" }` sets it (stored in `workspaces.json`, default `default`). `/v1/*` handlers call `resolveAgentWorkspace` and run the agent in that workspace; `X-Cursor-Workspace` still overrides it and may be an absolute path (under `CURSOR_BRIDGE_WORKSPACE`) or a workspace name/id; invalid values get `400 invalid_workspace`. Archive: `PATCH /api/workspaces/:id` `{ "archived": true\|false }` (not allowed for `default` or the API workspace); archived workspaces keep working but the sidebar (sidebar 📦 button) only lists them while searching or when open |
 | Workspace templates | `src/lib/workspace-templates.ts`, `public/chat-app.js` (`openWorkspaceTemplates`, `promptNewWorkspace`) | `/api/workspace-templates[/:id]` (unauthenticated, `workspace-templates.json`, 1 MB cap); sidebar 📋 button opens the manager (Edit = paste or upload AGENTS.md). `POST /api/workspaces` takes optional `templateId` and writes that AGENTS.md into the new workspace |
+| Web chat path hiding & file download | `src/lib/workspace-path-rewrite.ts`, `workspace-file.ts`, `handlers/chat-completions.ts` (`writeContentDelta`) | Web chat answers (`/api/agent/chat` only, not `/v1`) pass through a streaming rewriter: absolute paths under the session workspace dir (then `config.workspace`) lose that prefix and become links to unauthenticated `GET /api/workspace-file/b64/<base64url(full path)>[?download=1]`; code spans/fences only get the shortened path. `![](path.mp4|mp3|…)` embeds a `<video>`/`<audio>` player (URL gets `inline=1&kind=video|audio`; media inline only with `inline=1`, `Range` supported); plain links still download. Same classification as `/api/workspace-file?path=`; any file under `workspaces/` is downloadable (`.env`, `.git`, keys still blocked) |
 | Bridge preamble | `src/lib/bridge-context-preamble.ts` | |
 | Plugin marketplace & deploy | `src/lib/plugins/*` | OAuth login runs through `mcp-login.ts` (`runMcpLogin`); `mcp-login-claude.ts` swaps in `claude mcp login` when the request's `account` is a Claude account |
 | Admin UI & web chat | `src/lib/admin-dashboard.ts`, `chat-api.ts`, `public/` | Mobile layout: `public/chat*.css/js` |

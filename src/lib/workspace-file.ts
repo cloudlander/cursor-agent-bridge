@@ -7,6 +7,10 @@ import type { BridgeConfig } from "./config.js";
 import { OUTPUTS_DIR, UPLOADS_DIR } from "./chat-attachments.js";
 import { json } from "./http.js";
 import { userWorkspacesRoot } from "./workspaces.js";
+import {
+  WORKSPACE_FILE_B64_PREFIX,
+  decodeWorkspaceFileToken,
+} from "./workspace-path-rewrite.js";
 
 const IMAGE_EXTENSIONS = new Set([
   ".png",
@@ -46,9 +50,33 @@ const DOWNLOAD_EXTENSIONS = new Set([
   ".webm",
   ".mp3",
   ".wav",
+  ".ogg",
+  ".m4a",
+  ".mov",
+  ".ogv",
+]);
+
+/** Audio/video that `?inline=1` may play in the browser (not an XSS vector). */
+const MEDIA_EXTENSIONS = new Set([
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".ogv",
+  ".mp3",
+  ".wav",
+  ".ogg",
+  ".m4a",
 ]);
 
 const MIME: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -98,6 +126,11 @@ function isUnderRoot(resolvedFile: string, root: string): boolean {
 function pathHasBlockedSegment(resolvedPath: string): boolean {
   const parts = resolvedPath.split(path.sep);
   return parts.some((p) => BLOCKED_PATH_SEGMENTS.has(p));
+}
+
+/** Secrets / VCS / dependency paths that are never served or auto-deleted. */
+export function isSensitiveWorkspacePath(resolvedPath: string): boolean {
+  return isBlockedBasename(resolvedPath) || pathHasBlockedSegment(resolvedPath);
 }
 
 function isBlockedBasename(resolvedPath: string): boolean {
@@ -242,6 +275,7 @@ export function classifyWorkspaceFile(
   const userKind = userWorkspaceManagedKind(resolvedPath, config);
   const managed =
     isUnderManagedDir(resolvedPath, config.workspace) || userKind !== null;
+  const inUserWorkspace = isUnderRoot(resolvedPath, userWorkspacesRoot(config));
 
   if (ext === ".svg") {
     if (isUnderUploadsDir(resolvedPath, config.workspace) || userKind === "uploads") {
@@ -252,19 +286,20 @@ export function classifyWorkspaceFile(
       return "inline-image";
     }
     if (isCursorProjectAsset(resolvedPath)) return "inline-image";
+    if (inUserWorkspace) return "download";
     return null;
   }
 
   if (IMAGE_EXTENSIONS.has(ext)) {
     if (isUnderRoot(resolvedPath, config.workspace)) return "inline-image";
-    if (managed) return "inline-image";
+    if (managed || inUserWorkspace) return "inline-image";
     if (isCursorProjectAsset(resolvedPath)) return "inline-image";
     return null;
   }
 
   if (managed && !ext && sniffImageMime(resolvedPath)) return "inline-image";
 
-  if (managed) return "download";
+  if (managed || inUserWorkspace) return "download";
   if (isCursorProjectAsset(resolvedPath)) return "download";
   if (isUnderRoot(resolvedPath, config.workspace) && DOWNLOAD_EXTENSIONS.has(ext)) {
     return "download";
@@ -288,7 +323,10 @@ export function workspaceFileUrlForPath(filePath: string, download = false): str
 
 export function workspaceFileMatches(req: http.IncomingMessage): boolean {
   const pathname = (req.url ?? "").split("?")[0] ?? "";
-  return req.method === "GET" && pathname === "/api/workspace-file";
+  return (
+    req.method === "GET" &&
+    (pathname === "/api/workspace-file" || pathname.startsWith(WORKSPACE_FILE_B64_PREFIX))
+  );
 }
 
 function mimeForPath(filePath: string): string {
@@ -298,17 +336,41 @@ function mimeForPath(filePath: string): string {
   return "application/octet-stream";
 }
 
+/** Parses a single-range `Range: bytes=a-b` header; null = serve whole file, "invalid" = 416. */
+function parseByteRange(
+  header: string | undefined,
+  size: number,
+): { start: number; end: number } | "invalid" | null {
+  const m = /^bytes=(\d*)-(\d*)$/.exec((header ?? "").trim());
+  if (!m || (m[1] === "" && m[2] === "")) return null;
+  let start: number;
+  let end: number;
+  if (m[1] === "") {
+    const suffix = Number(m[2]);
+    if (suffix <= 0) return "invalid";
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === "" ? size - 1 : Math.min(Number(m[2]), size - 1);
+  }
+  if (start >= size || start > end) return "invalid";
+  return { start, end };
+}
+
 function serveFile(
   res: http.ServerResponse,
   filePath: string,
   mode: WorkspaceFileServeMode,
   forceDownload: boolean,
   forceInline = false,
+  rangeHeader?: string,
 ): void {
   const ext = path.extname(filePath).toLowerCase();
   const mime = mimeForPath(filePath);
-  const pdfInline = forceInline && ext === ".pdf" && mode === "download";
-  const asDownload = forceDownload || (mode === "download" && !pdfInline);
+  const inlineOk =
+    forceInline && mode === "download" && (ext === ".pdf" || MEDIA_EXTENSIONS.has(ext));
+  const asDownload = forceDownload || (mode === "download" && !inlineOk);
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) {
       res.writeHead(404, { "content-type": "text/plain" });
@@ -324,8 +386,26 @@ function serveFile(
     if (asDownload) {
       const name = path.basename(filePath);
       headers["content-disposition"] = `attachment; filename="${name.replace(/"/g, "")}"`;
-    } else if (pdfInline || (!IMAGE_EXTENSIONS.has(ext) && mode !== "inline-image")) {
+    } else if (inlineOk || (!IMAGE_EXTENSIONS.has(ext) && mode !== "inline-image")) {
       headers["content-disposition"] = "inline";
+    }
+    let range: { start: number; end: number } | null = null;
+    if (!asDownload && MEDIA_EXTENSIONS.has(ext)) {
+      headers["accept-ranges"] = "bytes";
+      const parsed = parseByteRange(rangeHeader, stat.size);
+      if (parsed === "invalid") {
+        res.writeHead(416, { "content-range": `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
+      range = parsed;
+    }
+    if (range) {
+      headers["content-range"] = `bytes ${range.start}-${range.end}/${stat.size}`;
+      headers["content-length"] = range.end - range.start + 1;
+      res.writeHead(206, headers);
+      fs.createReadStream(filePath, { start: range.start, end: range.end }).pipe(res);
+      return;
     }
     res.writeHead(200, headers);
     fs.createReadStream(filePath).pipe(res);
@@ -340,8 +420,20 @@ export function handleWorkspaceFile(
   const url = req.url ?? "";
   const qIdx = url.indexOf("?");
   const query = qIdx >= 0 ? url.slice(qIdx + 1) : "";
+  const pathname = qIdx >= 0 ? url.slice(0, qIdx) : url;
   const params = new URLSearchParams(query);
-  const rawPath = params.get("path");
+  let rawPath: string | null;
+  if (pathname.startsWith(WORKSPACE_FILE_B64_PREFIX)) {
+    rawPath = decodeWorkspaceFileToken(pathname.slice(WORKSPACE_FILE_B64_PREFIX.length));
+    if (!rawPath) {
+      json(res, 400, {
+        error: { message: "invalid base64url path token", code: "invalid_request" },
+      });
+      return;
+    }
+  } else {
+    rawPath = params.get("path");
+  }
   if (!rawPath) {
     json(res, 400, {
       error: { message: "path query parameter required", code: "invalid_request" },
@@ -377,6 +469,7 @@ export function handleWorkspaceFile(
     serveFile(res, resolved, "download", true);
     return;
   }
-  const allowPdfInline = wantInline && ext === ".pdf" && mode === "download";
-  serveFile(res, resolved, mode, forceDownload, allowPdfInline);
+  const rangeHeader =
+    typeof req.headers.range === "string" ? req.headers.range : undefined;
+  serveFile(res, resolved, mode, forceDownload, wantInline, rangeHeader);
 }

@@ -12,6 +12,7 @@ import {
   resolveWorkspaceFilePath,
   workspaceFileUrlForPath,
 } from "./workspace-file.js";
+import { workspaceFileB64Url } from "./workspace-path-rewrite.js";
 
 function baseConfig(workspace: string): BridgeConfig {
   return {
@@ -201,5 +202,64 @@ describe("workspace-file", () => {
     fs.writeFileSync(doc, "not an image");
     const resolved = resolveWorkspaceFilePath(doc, config)!;
     expect(classifyWorkspaceFile(resolved, config)).toBe("download");
+  });
+
+  it("downloads any file in a user workspace via the base64 route", async () => {
+    const wsDir = path.join(tmpDir, "workspaces", "ws_9f4eadce433e5277");
+    fs.mkdirSync(wsDir, { recursive: true });
+    const script = path.join(wsDir, "run.py");
+    fs.writeFileSync(script, "print(1)");
+    const env = path.join(wsDir, ".env");
+    fs.writeFileSync(env, "SECRET=1");
+
+    const server = http.createServer((req, res) => handleWorkspaceFile(req, res, config));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const url = (p: string) =>
+      `http://127.0.0.1:${port}${workspaceFileB64Url(p, true)}`;
+    try {
+      const ok = await fetch(url(script));
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get("content-disposition")).toContain('filename="run.py"');
+      expect(await ok.text()).toBe("print(1)");
+      expect((await fetch(url(env))).status).toBe(404);
+      const bad = await fetch(`http://127.0.0.1:${port}/api/workspace-file/b64/***`);
+      expect(bad.status).toBe(400);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("plays audio/video inline with range support, but still downloads by default", async () => {
+    const wsDir = path.join(tmpDir, "workspaces", "ws_9f4eadce433e5277");
+    fs.mkdirSync(wsDir, { recursive: true });
+    const video = path.join(wsDir, "clip.mp4");
+    fs.writeFileSync(video, "0123456789");
+
+    const server = http.createServer((req, res) => handleWorkspaceFile(req, res, config));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}${workspaceFileB64Url(video, false)}`;
+    try {
+      expect(base).toContain("inline=1&kind=video");
+      const full = await fetch(base);
+      expect(full.status).toBe(200);
+      expect(full.headers.get("content-type")).toBe("video/mp4");
+      expect(full.headers.get("content-disposition")).toBe("inline");
+      expect(full.headers.get("accept-ranges")).toBe("bytes");
+
+      const part = await fetch(base, { headers: { range: "bytes=2-5" } });
+      expect(part.status).toBe(206);
+      expect(part.headers.get("content-range")).toBe("bytes 2-5/10");
+      expect(await part.text()).toBe("2345");
+
+      const bad = await fetch(base, { headers: { range: "bytes=50-" } });
+      expect(bad.status).toBe(416);
+
+      const dl = await fetch(`http://127.0.0.1:${port}${workspaceFileB64Url(video, true)}`);
+      expect(dl.headers.get("content-disposition")).toContain("attachment");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
