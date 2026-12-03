@@ -1,5 +1,7 @@
 import * as http from "node:http";
 
+import { resolveAllowedAccountConfigDir } from "../account-config-dir.js";
+import { providerIdForConfigDir } from "../providers/registry.js";
 import type { BridgeConfig } from "../config.js";
 import { json, readBodyLimited } from "../http.js";
 import { ApiError, parseInstalledPluginId } from "./store.js";
@@ -66,6 +68,17 @@ export function checkMutationOrigin(req: http.IncomingMessage): void {
     if (err instanceof ApiError) throw err;
     throw new ApiError(403, "invalid origin");
   }
+}
+
+/**
+ * The Claude Code account an OAuth login is for, from the body's `account`
+ * (an account config dir). Unset or a Cursor account means the Cursor CLI.
+ */
+function claudeAccountOf(config: BridgeConfig, raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const dir = resolveAllowedAccountConfigDir(config, raw);
+  if (!dir) throw new ApiError(400, "unknown account");
+  return providerIdForConfigDir(dir) === "claude" ? dir : undefined;
 }
 
 function parseQuery(url: string): Record<string, string> {
@@ -216,13 +229,18 @@ export async function handlePluginApi(
 
     const installedRoute = matchInstalledPluginRoute(pathname);
     if (installedRoute?.sub === "mcp-login" && req.method === "POST") {
-      const body = (await readJsonBody(req)) as { server?: string; configDir?: string };
+      const body = (await readJsonBody(req)) as {
+        server?: string;
+        configDir?: string;
+        account?: string;
+      };
       const result = await startMcpLogin(
         config,
         installedRoute.id,
         String(body.server ?? ""),
         body.configDir,
         resolvePublicAppBase(req, config),
+        claudeAccountOf(config, body.account),
       );
       return json(res, 200, result);
     }
@@ -273,6 +291,7 @@ export async function handlePluginApi(
         name?: string;
         server?: string;
         configDir?: string;
+        account?: string;
       };
       const result = await startCatalogMcpLogin(
         config,
@@ -281,6 +300,7 @@ export async function handlePluginApi(
         body.server,
         body.configDir,
         resolvePublicAppBase(req, config),
+        claudeAccountOf(config, body.account),
       );
       return json(res, 200, result);
     }

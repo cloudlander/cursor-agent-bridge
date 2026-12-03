@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { runClaudeMcpList, stripTerminalEscapes } from "./claude-mcp.js";
 import type { BridgeConfig } from "./config.js";
+import { mcpServersForAcp } from "./mcp-acp-bridge.js";
+import type { AgentProviderId } from "./providers/types.js";
+import { providerIdForConfigDir } from "./providers/registry.js";
 import { resolveDeployTargets, defaultCursorConfigDir } from "./plugins/deploy.js";
 import { probeMcpAuth } from "./mcp-auth-probe.js";
 import { resolveMcpConfigDir, runMcpEnable } from "./plugins/mcp-enable.js";
@@ -43,6 +47,8 @@ export type SkillInfo = {
 };
 
 export type ToolsSummary = {
+  /** Agent whose MCP client the statuses come from. */
+  provider: AgentProviderId;
   overall: McpHealth;
   unavailable: string[];
   authRequired: string[];
@@ -194,23 +200,37 @@ async function agentWorkspaceDirs(config: BridgeConfig): Promise<string[]> {
 
 type CheckState = {
   statuses: Map<string, ParsedStatus>;
-  /** Auth-status tool per stdio server (null: has none), keyed by its launch command so edits re-probe. */
-  authTools: Map<string, { sig: string; tool: string | null }>;
   checkedAt: number | null;
   checking: boolean;
   error?: string;
   inflight: Promise<void> | null;
-  timer: NodeJS.Timeout | null;
 };
 
-const check: CheckState = {
-  statuses: new Map(),
-  authTools: new Map(),
-  checkedAt: null,
-  checking: false,
-  inflight: null,
-  timer: null,
-};
+/**
+ * One check per agent: Cursor accounts share the CLI's MCP config and approvals
+ * (key "cursor"); a Claude Code account has its own OAuth logins (key: its dir).
+ */
+const checks = new Map<string, CheckState>();
+let monitorTimer: NodeJS.Timeout | null = null;
+
+/** Auth-status tool per stdio server (null: has none), keyed by its launch command so edits re-probe. */
+const authTools = new Map<string, { sig: string; tool: string | null }>();
+
+function checkKey(configDir?: string): string {
+  return providerIdForConfigDir(configDir) === "claude" && configDir
+    ? path.resolve(configDir)
+    : "cursor";
+}
+
+function checkState(configDir?: string): CheckState {
+  const key = checkKey(configDir);
+  let st = checks.get(key);
+  if (!st) {
+    st = { statuses: new Map(), checkedAt: null, checking: false, inflight: null };
+    checks.set(key, st);
+  }
+  return st;
+}
 
 const ANSI_RE = /\u001b\[[0-9;]*m/g;
 
@@ -239,6 +259,25 @@ export function parseMcpListOutput(output: string): Map<string, ParsedStatus> {
     else if (raw === "requires_authentication") {
       out.set(m[1], { status: "auth_required", detail: "Authentication required" });
     } else out.set(m[1], { status: "unavailable", detail: STATUS_LABELS[raw] ?? raw });
+  }
+  return out;
+}
+
+/** Parse `claude mcp list`: `name: target (HTTP) - ✔ Connected`, `… - ! Needs authentication`, `… - ✘ Failed to connect — why`. */
+export function parseClaudeMcpListOutput(output: string): Map<string, ParsedStatus> {
+  const out = new Map<string, ParsedStatus>();
+  for (const line of stripTerminalEscapes(output).split(/\r?\n/)) {
+    // The mark before the text varies (✔ ✓ ! ✘ ⏸); the text is what counts.
+    const m = /^(\S+): .*?\s-\s[^\sA-Za-z0-9]+\s*(.+?)\s*$/.exec(line.trim());
+    if (!m) continue;
+    const [, name, text] = m;
+    if (/^connected\b/i.test(text)) out.set(name, { status: "ok" });
+    else if (/^needs auth/i.test(text)) {
+      out.set(name, { status: "auth_required", detail: "Authentication required" });
+    } else if (/^failed to connect/i.test(text)) {
+      const why = text.replace(/^failed to connect\s*—?\s*/i, "").trim();
+      out.set(name, { status: "unavailable", detail: why || "Failed to connect" });
+    } else out.set(name, { status: "unavailable", detail: text });
   }
   return out;
 }
@@ -286,7 +325,7 @@ async function applyAuthProbes(
         return;
       }
       const sig = JSON.stringify([def.command, def.args]);
-      const cached = check.authTools.get(name);
+      const cached = authTools.get(name);
       const known = cached?.sig === sig ? cached.tool : undefined;
       if (known === null) return;
       const probe = await probeMcpAuth(def, {
@@ -294,7 +333,7 @@ async function applyAuthProbes(
         knownTool: known,
       });
       if (!probe) return;
-      check.authTools.set(name, { sig, tool: probe.tool });
+      authTools.set(name, { sig, tool: probe.tool });
       if (probe.auth?.required) {
         statuses.set(name, {
           status: "auth_required",
@@ -316,67 +355,95 @@ async function approveMcps(config: BridgeConfig, names: string[]): Promise<Map<s
   return failed;
 }
 
-/** Run one status check; concurrent callers share it. */
-export function refreshMcpStatus(config: BridgeConfig): Promise<void> {
-  if (check.inflight) return check.inflight;
-  check.checking = true;
-  check.inflight = (async () => {
-    try {
-      const configured = Object.keys(configuredServers(config));
-      const disabled = new Set(readDisabledMcps(config));
-      if (disabled.size) {
-        for (const dir of await agentWorkspaceDirs(config)) {
-          syncDisabledMcpForWorkspace(config, dir);
-        }
-      }
-      if (configured.length && configured.every((n) => disabled.has(n))) {
-        check.statuses = new Map();
-      } else {
-        let parsed = parseMcpListOutput(await runMcpList(config));
-        // A checked server is an approved one: approve whatever the CLI still asks approval for.
-        const pending = [...parsed]
-          .filter(([name, st]) => st.needsApproval && !disabled.has(name))
-          .map(([name]) => name);
-        if (pending.length) {
-          const failed = await approveMcps(config, pending);
-          if (failed.size < pending.length) parsed = parseMcpListOutput(await runMcpList(config));
-          for (const [name, msg] of failed) {
-            parsed.set(name, { status: "unavailable", detail: `Approval failed: ${msg}` });
-          }
-        }
-        await applyAuthProbes(config, parsed);
-        check.statuses = parsed;
-      }
-      check.error = undefined;
-    } catch (err) {
-      check.error = err instanceof Error ? err.message : String(err);
-    } finally {
-      check.checkedAt = Date.now();
-      check.checking = false;
-      check.inflight = null;
+async function checkCursor(config: BridgeConfig, st: CheckState): Promise<void> {
+  const configured = Object.keys(configuredServers(config));
+  const disabled = new Set(readDisabledMcps(config));
+  if (disabled.size) {
+    for (const dir of await agentWorkspaceDirs(config)) {
+      syncDisabledMcpForWorkspace(config, dir);
     }
-  })();
-  return check.inflight;
+  }
+  if (configured.length && configured.every((n) => disabled.has(n))) {
+    st.statuses = new Map();
+    return;
+  }
+  let parsed = parseMcpListOutput(await runMcpList(config));
+  // A checked server is an approved one: approve whatever the CLI still asks approval for.
+  const pending = [...parsed]
+    .filter(([name, status]) => status.needsApproval && !disabled.has(name))
+    .map(([name]) => name);
+  if (pending.length) {
+    const failed = await approveMcps(config, pending);
+    if (failed.size < pending.length) parsed = parseMcpListOutput(await runMcpList(config));
+    for (const [name, msg] of failed) {
+      parsed.set(name, { status: "unavailable", detail: `Approval failed: ${msg}` });
+    }
+  }
+  await applyAuthProbes(config, parsed);
+  st.statuses = parsed;
 }
 
-/** Start the periodic background check (once per process). */
+/** Claude Code has no approval step: it connects every server the Tools view leaves enabled. */
+async function checkClaude(
+  config: BridgeConfig,
+  accountDir: string,
+  st: CheckState,
+): Promise<void> {
+  const servers = mcpServersForAcp(config, config.workspace);
+  if (!servers.length) {
+    st.statuses = new Map();
+    return;
+  }
+  const listed = parseClaudeMcpListOutput(
+    await runClaudeMcpList(accountDir, servers, config.workspace),
+  );
+  const parsed = new Map([...listed].filter(([name]) => servers.some((s) => s.name === name)));
+  await applyAuthProbes(config, parsed);
+  st.statuses = parsed;
+}
+
+/** Run one status check for the account's agent; concurrent callers share it. */
+export function refreshMcpStatus(config: BridgeConfig, configDir?: string): Promise<void> {
+  const st = checkState(configDir);
+  if (st.inflight) return st.inflight;
+  st.checking = true;
+  st.inflight = (async () => {
+    try {
+      if (providerIdForConfigDir(configDir) === "claude" && configDir) {
+        await checkClaude(config, configDir, st);
+      } else {
+        await checkCursor(config, st);
+      }
+      st.error = undefined;
+    } catch (err) {
+      st.error = err instanceof Error ? err.message : String(err);
+    } finally {
+      st.checkedAt = Date.now();
+      st.checking = false;
+      st.inflight = null;
+    }
+  })();
+  return st.inflight;
+}
+
+/** Start the periodic background check of the Cursor CLI (once per process). */
 export function startToolsMonitor(config: BridgeConfig): void {
-  if (check.timer) return;
+  if (monitorTimer) return;
   const tick = () => void refreshMcpStatus(config);
   const first = setTimeout(() => {
     tick();
-    check.timer = setInterval(tick, MCP_CHECK_INTERVAL_MS);
-    check.timer.unref();
+    monitorTimer = setInterval(tick, MCP_CHECK_INTERVAL_MS);
+    monitorTimer.unref();
   }, MCP_CHECK_FIRST_DELAY_MS);
   first.unref();
   // Mark started so later calls don't schedule a second loop before the first fires.
-  check.timer = first;
+  monitorTimer = first;
 }
 
 // ───────────────────────── MCP listing ─────────────────────────
 
 /** The CLI reads `~/.cursor/mcp.json`; plugin deploys also land in the bridge's config dir. */
-function configuredServers(config: BridgeConfig): Record<string, RawMcpDef> {
+export function configuredServers(config: BridgeConfig): Record<string, RawMcpDef> {
   return {
     ...readConfiguredMcpServers(resolveMcpConfigDir(config)),
     ...readConfiguredMcpServers(defaultCursorConfigDir()),
@@ -391,7 +458,8 @@ export function readEnabledMcpServers(config: BridgeConfig): Record<string, RawM
   );
 }
 
-export function listMcpTools(config: BridgeConfig): McpToolInfo[] {
+export function listMcpTools(config: BridgeConfig, configDir?: string): McpToolInfo[] {
+  const check = checkState(configDir);
   const disabled = new Set(readDisabledMcps(config));
   const servers = configuredServers(config);
   const names = new Set([...Object.keys(servers), ...check.statuses.keys(), ...disabled]);
@@ -411,7 +479,12 @@ export function listMcpTools(config: BridgeConfig): McpToolInfo[] {
       status = cached.status;
       statusDetail = cached.detail;
     } else if (check.error) statusDetail = check.error;
-    else if (check.checkedAt && !check.checking) statusDetail = "Not loaded by the Cursor CLI";
+    else if (check.checkedAt && !check.checking) {
+      statusDetail =
+        providerIdForConfigDir(configDir) === "claude"
+          ? "Not loaded by Claude Code"
+          : "Not loaded by the Cursor CLI";
+    }
     out.push({
       name,
       source: name.startsWith("plugin-") ? "plugin" : "user",
@@ -425,7 +498,8 @@ export function listMcpTools(config: BridgeConfig): McpToolInfo[] {
   return out;
 }
 
-export function summarizeTools(mcp: McpToolInfo[]): ToolsSummary {
+export function summarizeTools(mcp: McpToolInfo[], configDir?: string): ToolsSummary {
+  const check = checkState(configDir);
   const unavailable = mcp.filter((m) => m.status === "unavailable").map((m) => m.name);
   const authRequired = mcp.filter((m) => m.status === "auth_required").map((m) => m.name);
   const known = mcp.some(
@@ -434,6 +508,7 @@ export function summarizeTools(mcp: McpToolInfo[]): ToolsSummary {
   const overall: McpHealth =
     unavailable.length || authRequired.length ? "unavailable" : known ? "ok" : "unknown";
   return {
+    provider: providerIdForConfigDir(configDir),
     overall,
     unavailable,
     authRequired,
@@ -443,15 +518,26 @@ export function summarizeTools(mcp: McpToolInfo[]): ToolsSummary {
   };
 }
 
-/** Cached view; the background monitor keeps it fresh. */
-export function getToolsSnapshot(config: BridgeConfig): {
+/**
+ * Cached view. The background monitor keeps the Cursor CLI's fresh; a Claude
+ * Code account is checked when someone asks for it and its result is stale.
+ */
+export function getToolsSnapshot(config: BridgeConfig, configDir?: string): {
   mcp: McpToolInfo[];
   skills: SkillInfo[];
   summary: ToolsSummary;
 } {
-  if (process.env.VITEST !== "true") startToolsMonitor(config);
-  const mcp = listMcpTools(config);
-  return { mcp, skills: listSkills(), summary: summarizeTools(mcp) };
+  if (process.env.VITEST !== "true") {
+    if (providerIdForConfigDir(configDir) === "cursor") startToolsMonitor(config);
+    else {
+      const st = checkState(configDir);
+      if (!st.inflight && (!st.checkedAt || Date.now() - st.checkedAt > MCP_CHECK_INTERVAL_MS)) {
+        void refreshMcpStatus(config, configDir);
+      }
+    }
+  }
+  const mcp = listMcpTools(config, configDir);
+  return { mcp, skills: listSkills(), summary: summarizeTools(mcp, configDir) };
 }
 
 export async function setMcpEnabled(
@@ -459,7 +545,10 @@ export async function setMcpEnabled(
   name: string,
   enabled: boolean,
 ): Promise<void> {
-  const known = new Set([...Object.keys(configuredServers(config)), ...check.statuses.keys()]);
+  const known = new Set([
+    ...Object.keys(configuredServers(config)),
+    ...[...checks.values()].flatMap((st) => [...st.statuses.keys()]),
+  ]);
   const disabled = new Set(readDisabledMcps(config));
   if (!known.has(name) && !disabled.has(name)) {
     throw new ApiError(404, `unknown MCP server: ${name}`);
@@ -476,12 +565,13 @@ export async function setMcpEnabled(
       );
     }
   }
-  check.statuses.delete(name);
+  for (const st of checks.values()) st.statuses.delete(name);
   if (enabled) {
     const failed = await approveMcps(config, [name]);
     if (failed.size) console.warn(`[cursor-api-proxy] MCP approve ${name}: ${failed.get(name)}`);
   }
-  void refreshMcpStatus(config);
+  // The approval is shared by every agent, so every checked account re-checks.
+  for (const key of checks.keys()) void refreshMcpStatus(config, key === "cursor" ? undefined : key);
 }
 
 // ───────────────────────── skills ─────────────────────────

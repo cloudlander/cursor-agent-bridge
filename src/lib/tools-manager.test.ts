@@ -12,6 +12,7 @@ import {
   listMcpTools,
   listSkills,
   normalizeSkillContent,
+  parseClaudeMcpListOutput,
   parseFrontmatter,
   parseMcpListOutput,
   readSkill,
@@ -45,6 +46,28 @@ describe("parseMcpListOutput", () => {
       needsApproval: true,
     });
     expect(m.size).toBe(1);
+  });
+});
+
+describe("parseClaudeMcpListOutput", () => {
+  it("maps `claude mcp list` lines to health", () => {
+    const m = parseClaudeMcpListOutput(
+      [
+        "Checking MCP server health…",
+        "",
+        "a: https://a.example/mcp (HTTP) - ✔ Connected",
+        "e: https://e.example/mcp (HTTP) - ✓ Connected",
+        "b: https://b.example/mcp (HTTP) - ! Needs authentication",
+        "c: http://127.0.0.1:9/x (HTTP) - ✘ Failed to connect — ECONNREFUSED: nope - really",
+        "d: /bin/cat  - ✘ Failed to connect",
+      ].join("\n"),
+    );
+    expect(m.get("a")).toEqual({ status: "ok" });
+    expect(m.get("b")).toEqual({ status: "auth_required", detail: "Authentication required" });
+    expect(m.get("c")).toEqual({ status: "unavailable", detail: "ECONNREFUSED: nope - really" });
+    expect(m.get("d")).toEqual({ status: "unavailable", detail: "Failed to connect" });
+    expect(m.get("e")).toEqual({ status: "ok" });
+    expect(m.size).toBe(5);
   });
 });
 
@@ -165,6 +188,26 @@ describe("tools on disk", () => {
     expect(auth.authRequired).toEqual(["plugin-p-two"]);
     expect(auth.unavailable).toEqual([]);
     expect(auth.overall).toBe("unavailable");
+  });
+
+  it("keeps MCP status per Claude Code account", () => {
+    const cfg = config();
+    fs.mkdirSync(path.join(home, ".cursor"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { "plugin-p-two": { url: "https://a/b" } } }),
+    );
+    const claude = path.join(home, "accounts", "claude-a");
+    fs.mkdirSync(claude, { recursive: true });
+    fs.writeFileSync(
+      path.join(claude, "account.json"),
+      JSON.stringify({ provider: "claude", label: "A", profile: "direct", verifiedAt: "2026-01-01" }),
+    );
+    expect(summarizeTools(listMcpTools(cfg)).provider).toBe("cursor");
+    expect(summarizeTools(listMcpTools(cfg, claude), claude).provider).toBe("claude");
+    expect(listMcpTools(cfg, claude).map((m) => [m.name, m.status])).toEqual([
+      ["plugin-p-two", "unknown"],
+    ]);
   });
 
   it("adds disabled servers to a workspace's CLI disabled list without removing others", () => {
