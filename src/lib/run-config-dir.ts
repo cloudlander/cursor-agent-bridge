@@ -73,6 +73,27 @@ export function createRunConfigDir(sourceDir: string): RunConfigDir {
       }
     }
   }
+  return disposableDir(dir);
+}
+
+/**
+ * A private `CLAUDE_CONFIG_DIR` for one Claude Code run, seeded from the
+ * account's `claude-home/` template. Claude writes `.claude.json`, session
+ * transcripts and `projects/` there; all of it is deleted with the run.
+ */
+export function createClaudeRunConfigDir(templateDir: string): RunConfigDir {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-proxy-config-"));
+  try {
+    fs.cpSync(templateDir, dir, { recursive: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      debugConfig("claude run config dir: cannot copy %s: %s", templateDir, String(error));
+    }
+  }
+  return disposableDir(dir);
+}
+
+function disposableDir(dir: string): RunConfigDir {
   let disposed = false;
   return {
     dir,

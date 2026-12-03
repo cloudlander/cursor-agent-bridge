@@ -108,6 +108,10 @@
   const state = {
     config: null,
     models: [],
+    /** Modes the selected account's agent supports (from /api/agent/models). */
+    modelModes: null,
+    /** Effort/fast selects the selected account's agent reports (capabilities.options). */
+    modelChoices: [],
     /** Cursor account rows from GET /api/cursor-account */
     accounts: [],
     accountSnapshotAt: null,
@@ -3364,6 +3368,9 @@
         renderMessages();
       }));
     }
+    if (!isUser && m.runInfo && !m.streaming) {
+      actions.appendChild(el('span', { class: 'chat-msg-run', title: 'Provider/model:mode' }, m.runInfo));
+    }
     if (m.content && !m.streaming) {
       actions.appendChild(actionBtn('Copy', 'Copy message', async e => {
         flash(e.currentTarget, (await copyText(m.content)) ? 'Copied' : 'Failed');
@@ -3467,10 +3474,56 @@
     return '·';
   }
 
+  const PROVIDER_ICONS = {
+    claude:
+      '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><g stroke="#d97757" stroke-width="1.6" stroke-linecap="round"><path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2"/></g></svg>',
+    cursor:
+      '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.2l5.9 3.4v6.8L8 14.8l-5.9-3.4V4.6z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 8l5.9-3.4M8 8v6.8M8 8L2.1 4.6" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>',
+  };
+
+  function providerIcon(provider) {
+    const id = provider === 'claude' ? 'claude' : 'cursor';
+    const label = id === 'claude' ? 'Claude Code' : 'Cursor';
+    return el('span', {
+      class: `chat-provider-icon provider-${id}`,
+      title: label,
+      role: 'img',
+      'aria-label': label,
+      html: PROVIDER_ICONS[id],
+    });
+  }
+
   function accountOptionLabel(acc) {
     const who = acc.email || acc.displayName || acc.name || 'account';
+    if (acc.provider === 'claude') return `✳ ${who} (Claude Code)`;
     const use = accountUsageLabel(acc);
     return `${who} (${use})`;
+  }
+
+  /** Label next to the icon: the icon already names Claude Code, so drop the star. */
+  function accountVisibleText(acc) {
+    const who = acc.email || acc.displayName || acc.name || 'account';
+    return acc.provider === 'claude' ? who : accountOptionLabel(acc);
+  }
+
+  /** Mode for this thread, limited to what the selected account's agent runs. */
+  function effectiveThreadMode(thread) {
+    const mode = thread?.mode || state.config?.mode || 'agent';
+    const allowed = state.modelModes;
+    if (!Array.isArray(allowed) || !allowed.length || allowed.includes(mode)) return mode;
+    return allowed[0];
+  }
+
+  function renderModeOptions() {
+    const modeSel = $('chat-mode');
+    if (!modeSel) return;
+    const allowed = state.modelModes;
+    for (const opt of modeSel.options) {
+      const ok = !Array.isArray(allowed) || allowed.includes(opt.value);
+      opt.hidden = !ok;
+      opt.disabled = !ok;
+    }
+    modeSel.value = effectiveThreadMode(activeThread());
   }
 
   function selectedAccountRow() {
@@ -3497,7 +3550,7 @@
       return;
     }
     const acc = selectedAccountRow() || rows[0];
-    vis.textContent = accountOptionLabel(acc);
+    vis.replaceChildren(providerIcon(acc.provider), el('span', {}, accountVisibleText(acc)));
     wrap.classList.remove('no-account');
     if (rows.length <= 1) {
       wrap.classList.add('single-account');
@@ -3536,6 +3589,45 @@
     }
   }
 
+  /**
+   * Provider the thread is pinned to while a turn is running; unset when idle,
+   * since every turn resends the history and may run on either provider.
+   */
+  function threadProviderLock() {
+    const thread = activeThread();
+    if (!thread || !(isBusy(thread) || thread.messages.some(m => m.streaming))) return '';
+    const dir = thread.accountConfigDir;
+    const acc = dir ? accountRows().find(a => a.configDir === dir) : null;
+    return acc ? (acc.provider || 'cursor') : '';
+  }
+
+  /** Re-apply the running-turn lock to the account options without rebuilding them. */
+  function syncProviderLock() {
+    const sel = $('chat-account');
+    if (!sel) return;
+    const lockedProvider = threadProviderLock();
+    for (const opt of sel.options) {
+      const acc = accountRows().find(a => a.configDir === opt.value);
+      if (!acc) continue;
+      const locked = !!lockedProvider && (acc.provider || 'cursor') !== lockedProvider;
+      opt.disabled = locked;
+      opt.title = locked
+        ? `Wait for the current reply to finish to use ${providerLabel(acc.provider)}`
+        : `${acc.email || acc.name || ''} · ${accountUsageLabel(acc)}`;
+    }
+  }
+
+  function providerLabel(provider) {
+    return provider === 'claude' ? 'Claude' : 'Cursor';
+  }
+
+  /** "Provider/model:mode" for a turn started now, e.g. Claude/sonnet-high:plan. */
+  function currentRunInfo(thread) {
+    const acc = selectedAccountRow();
+    if (!thread || !acc) return '';
+    return `${providerLabel(acc.provider)}/${thread.model || 'default'}:${effectiveThreadMode(thread)}`;
+  }
+
   function renderAccountOptions() {
     const sel = $('chat-account');
     if (!sel) return;
@@ -3548,16 +3640,44 @@
       return;
     }
     sel.replaceChildren(
-      ...rows.map(acc => el('option', {
-        value: acc.configDir,
-        title: `${acc.email || acc.name || ''} · ${accountUsageLabel(acc)}`,
-      }, accountOptionLabel(acc))),
+      ...rows.map(acc => el('option', { value: acc.configDir }, accountOptionLabel(acc))),
     );
+    syncProviderLock();
     if (picked && rows.some(a => a.configDir === picked)) sel.value = picked;
     else if (rows[0]) sel.value = rows[0].configDir;
     sel.disabled = rows.length <= 1;
     ensureThreadAccountConfigDir();
     updateAccountVisible();
+  }
+
+  /**
+   * Split a thread model id into catalog id plus the effort/fast choices the
+   * account offers (`sonnet-high-fast` -> sonnet, effort high, fast on).
+   * Accounts with no choices keep the id whole.
+   */
+  function splitModelChoices(model) {
+    const out = { base: model || '', effort: '', fast: '' };
+    const choices = state.modelChoices;
+    if (!out.base || !choices.length) return out;
+    const fast = choices.find(c => c.id === 'fast');
+    const effort = choices.find(c => c.id === 'effort');
+    if (fast && out.base.endsWith('-fast')) {
+      out.base = out.base.slice(0, -5);
+      out.fast = fast.values.find(v => v.value === 'on')?.value || '';
+    }
+    for (const v of effort?.values || []) {
+      if (out.base.endsWith(`-${v.value}`)) {
+        out.effort = v.value;
+        out.base = out.base.slice(0, -(v.value.length + 1));
+        break;
+      }
+    }
+    return out;
+  }
+
+  function composeModelId(base, effort, fast) {
+    if (!base) return '';
+    return `${base}${effort ? `-${effort}` : ''}${fast ? '-fast' : ''}`;
   }
 
   function renderModelOptions() {
@@ -3566,14 +3686,46 @@
     const thread = activeThread();
     const cfg = state.config || {};
     const def = cfg.defaultModel || 'auto';
-    const current = thread?.model || '';
+    const parts = splitModelChoices(thread?.model || '');
+    const current = parts.base;
     const ids = state.models.map(m => m.id);
     if (current && !ids.includes(current)) ids.unshift(current);
     sel.replaceChildren(
-      el('option', { value: '' }, `Default (${def})`),
+      el('option', { value: '' }, state.modelChoices.length ? 'Default' : `Default (${def})`),
       ...ids.map(id => el('option', { value: id }, id)),
     );
     sel.value = current;
+    renderModelChoices(parts);
+  }
+
+  /** One select per effort/fast option the account's agent reports. */
+  function renderModelChoices(parts) {
+    const host = $('chat-model-options');
+    if (!host) return;
+    const choices = parts.base ? state.modelChoices : [];
+    host.replaceChildren(...choices.map(choice => {
+      const sel = el('select', {
+        class: 'chat-mode-select chat-model-choice',
+        title: choice.label,
+        'aria-label': choice.label,
+        'data-choice': choice.id,
+      },
+      el('option', { value: '' }, choice.id === 'fast' ? 'Fast: off' : `${choice.label}: default`),
+      ...choice.values
+        .filter(v => !(choice.id === 'fast' && v.value === 'off'))
+        .map(v => el('option', { value: v.value }, choice.id === 'fast' ? 'Fast: on' : v.label)));
+      sel.value = choice.id === 'fast' ? parts.fast : parts.effort;
+      sel.addEventListener('change', () => {
+        if (isReadOnlySession()) return;
+        const t = ensureActiveThread();
+        const cur = splitModelChoices(t.model || '');
+        if (choice.id === 'fast') cur.fast = sel.value;
+        else cur.effort = sel.value;
+        t.model = composeModelId(cur.base, cur.effort, cur.fast);
+        markThreadDirty(t.id);
+      });
+      return sel;
+    }));
   }
 
   function renderToolbar() {
@@ -3581,8 +3733,7 @@
     const titleEl = $('chat-title');
     if (titleEl) titleEl.textContent = thread ? threadTitle(thread) : 'New chat';
 
-    const modeSel = $('chat-mode');
-    if (modeSel) modeSel.value = thread?.mode || state.config?.mode || 'agent';
+    renderModeOptions();
     renderAccountOptions();
     renderModelOptions();
     renderComposerState();
@@ -3591,6 +3742,7 @@
 
   function renderComposerState() {
     syncActiveFilterButton();
+    syncProviderLock();
     const busy = isBusy();
     const readOnly = isReadOnlySession();
     const noAccount = !accountRows().length;
@@ -3794,7 +3946,10 @@
 
     if (!dir) {
       state.models = [];
+      state.modelModes = null;
+      state.modelChoices = [];
       renderModelOptions();
+      renderModeOptions();
       return;
     }
     if (showProgress) {
@@ -3809,9 +3964,15 @@
       const data = await r.json();
       if (seq !== state.modelsLoadSeq) return;
       state.models = (data.data || []).filter(m => m && m.id);
+      const caps = data.capabilities || {};
+      const modes = Array.isArray(caps.modes) ? caps.modes : data.modes;
+      state.modelModes = Array.isArray(modes) ? modes : null;
+      state.modelChoices = Array.isArray(caps.options) ? caps.options : [];
     } catch {
       if (seq !== state.modelsLoadSeq) return;
       state.models = [];
+      state.modelModes = null;
+      state.modelChoices = [];
     } finally {
       if (seq === state.modelsLoadSeq) {
         if (state.modelsLoadProgressTimer) {
@@ -3820,6 +3981,7 @@
         }
         if (showProgress) setAccountSwitchLoading(false);
         renderModelOptions();
+        renderModeOptions();
       }
     }
   }
@@ -3920,7 +4082,7 @@
       threadId: thread.id,
       workspaceId: thread.workspaceId || state.currentWorkspaceId || 'default',
       model: thread.model || cfg.defaultModel,
-      mode: thread.mode || cfg.mode || 'agent',
+      mode: effectiveThreadMode(thread),
       stream: true,
       messages: thread.messages
         .filter(m => !m.streaming && !m.error && messageHasPayload(m))
@@ -3928,6 +4090,8 @@
     };
     const accountDir = thread.accountConfigDir || activeAccountConfigDir();
     payload.accountConfigDir = accountDir || '';
+    const runInfo = currentRunInfo(thread);
+    if (runInfo) payload.runInfo = runInfo;
     return payload;
   }
 
@@ -4169,6 +4333,8 @@
   /** Streams an assistant reply for `thread` (last message must be the pending assistant). */
   async function runAssistantStream(thread) {
     const msg = thread.messages[thread.messages.length - 1];
+    const runInfo = currentRunInfo(thread);
+    if (runInfo) msg.runInfo = runInfo;
     const ac = new AbortController();
     state.streams.set(thread.id, ac);
     state.stickToBottom = true;
@@ -5003,7 +5169,14 @@
     $('chat-account')?.addEventListener('change', e => {
       if (isReadOnlySession() || e.target.disabled) return;
       const t = ensureActiveThread();
+      const before = accountRows().find(a => a.configDir === t.accountConfigDir);
+      const after = accountRows().find(a => a.configDir === e.target.value);
       t.accountConfigDir = e.target.value;
+      // Model ids differ per provider; fall back to the new account's default.
+      // The history is resent on the next turn, so the context carries over.
+      if (before && after && (before.provider || 'cursor') !== (after.provider || 'cursor')) {
+        t.model = '';
+      }
       markThreadDirty(t.id);
       updateAccountVisible();
       void loadModels(t.accountConfigDir, { showProgress: true });
@@ -5017,7 +5190,9 @@
     $('chat-model')?.addEventListener('change', e => {
       if (isReadOnlySession()) return;
       const t = ensureActiveThread();
-      t.model = e.target.value;
+      const cur = splitModelChoices(t.model || '');
+      t.model = composeModelId(e.target.value, cur.effort, cur.fast);
+      renderModelChoices(splitModelChoices(t.model));
       markThreadDirty(t.id);
     });
 

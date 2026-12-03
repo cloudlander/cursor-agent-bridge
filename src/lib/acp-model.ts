@@ -34,8 +34,10 @@ export type AcpCatalogModel = { modelId: string; name: string };
 
 export type AcpConfigOption = {
   id: string;
+  name?: string;
+  category?: string;
   currentValue?: string;
-  options?: Array<{ value?: string }>;
+  options?: Array<{ value?: string; name?: string }>;
 };
 
 /** The model-related part of an ACP `session/new` result. */
@@ -51,6 +53,72 @@ export type AcpSessionModelState = {
  * The model request. Both ACP paths take these fields in their options and
  * pass them through unchanged, so they always decide on the same inputs.
  */
+/**
+ * The session model catalog. Cursor sends `models`; Claude Code
+ * (claude-agent-acp) sends only a `configOptions` select with
+ * `category: "model"`, whose values are the ids `set_config_option` takes.
+ */
+export function acpSessionModelState(
+  session: AcpSessionModelState | undefined,
+): AcpSessionModelState | undefined {
+  if (!session || session.models?.availableModels?.length) return session;
+  const select = session.configOptions?.find(
+    (option) => option.category === "model" || option.id === "model",
+  );
+  const availableModels = (select?.options ?? [])
+    .filter((item) => item.value != null && String(item.value) !== "")
+    .map((item) => ({
+      modelId: String(item.value),
+      name: item.name?.trim() || String(item.value),
+    }));
+  if (!availableModels.length) return session;
+  return {
+    ...session,
+    models: {
+      currentModelId:
+        select?.currentValue != null ? String(select.currentValue) : undefined,
+      availableModels,
+    },
+  };
+}
+
+/** A session select the UI offers next to the model; the bridge applies it as a model-id suffix. */
+export type AcpSessionChoice = {
+  id: "effort" | "fast";
+  label: string;
+  values: Array<{ value: string; label: string }>;
+  current?: string;
+};
+
+/**
+ * The effort and fast selects from `session/new`. They are the only ones the
+ * model id can carry (`sonnet-high-fast`); `default` means "no suffix".
+ */
+export function acpSessionChoices(
+  session: AcpSessionModelState | undefined,
+): AcpSessionChoice[] {
+  const choices: AcpSessionChoice[] = [];
+  for (const id of ["effort", "fast"] as const) {
+    const option = session?.configOptions?.find((item) => item.id === id);
+    const values = (option?.options ?? [])
+      .filter((item) => item.value != null && String(item.value) !== "default")
+      .map((item) => ({
+        value: String(item.value),
+        label: item.name?.trim() || String(item.value),
+      }));
+    if (!option || !values.length) continue;
+    choices.push({
+      id,
+      label: option.name?.trim() || (id === "fast" ? "Fast" : "Effort"),
+      values,
+      ...(option.currentValue != null
+        ? { current: String(option.currentValue) }
+        : {}),
+    });
+  }
+  return choices;
+}
+
 export type AcpModelOptions = {
   /** Public CLI id (`agent --list-models`); also spawned as `agent acp --model`. */
   model?: string;
@@ -518,10 +586,11 @@ function booleanChange(
 ): OptionChange {
   const option = findOption(options, id);
   if (!option) return desired ? { problem: `has no ${id} parameter` } : undefined;
-  const value = String(desired);
-  if (!optionValues(option).includes(value)) {
+  const accepted = desired ? ["true", "on"] : ["false", "off"];
+  const value = optionValues(option).find((item) => accepted.includes(norm(item)));
+  if (!value) {
     return {
-      problem: `does not offer ${id}=${value} (available: ${optionValues(option).join(", ")})`,
+      problem: `does not offer ${id}=${String(desired)} (available: ${optionValues(option).join(", ")})`,
     };
   }
   return changeTo(option, value);
@@ -627,6 +696,7 @@ export async function configureAcpSessionModel(
 ): Promise<AcpModelPlan> {
   const requested = request.model?.trim();
   if (!requested) return { action: "skip" };
+  session = acpSessionModelState(session);
   const plan = decideAcpModel(requested, session, request.modelAliases);
   debugAcp("ACP model: %s -> %s", requested, describePlan(plan));
   if (plan.action === "missing") {

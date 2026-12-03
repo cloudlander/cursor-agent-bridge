@@ -8,17 +8,10 @@ import type { CursorExecutionMode } from "./execution-mode.js";
 import { run, runStreaming } from "./process.js";
 import type { ClientToolDefinition } from "./tool-types.js";
 import { getChatOnlyEnvOverrides } from "./workspace.js";
-import { applyAccountCliAuthEnv } from "./account-cli-auth.js";
-import { readCursorCliAuth } from "./cursor-account-snapshot.js";
-import { createRunConfigDir, type RunConfigDir } from "./run-config-dir.js";
-import { syncAccessTokenCacheForAuth } from "./token-cache.js";
+import { providerForConfigDir } from "./providers/registry.js";
+import type { AcpLaunch, AgentProvider } from "./providers/types.js";
+import type { RunConfigDir } from "./run-config-dir.js";
 import { syncDisabledMcpForWorkspace } from "./tools-manager.js";
-
-function cacheTokenForAccount(configDir?: string): void {
-  if (!configDir) return;
-  const auth = readCursorCliAuth(configDir);
-  syncAccessTokenCacheForAuth(configDir, auth.authId);
-}
 
 export type AgentRunResult = {
   code: number;
@@ -26,90 +19,63 @@ export type AgentRunResult = {
   stderr: string;
 };
 
-function acpArgsWithModel(acpArgs: string[], model: string): string[] {
-  const i = acpArgs.indexOf("acp");
-  if (i === -1) return acpArgs;
-  return [...acpArgs.slice(0, i + 1), "--model", model, ...acpArgs.slice(i + 1)];
-}
-
-function acpArgsWithMode(acpArgs: string[], mode: CursorExecutionMode): string[] {
-  const i = acpArgs.indexOf("acp");
-  if (i === -1) return acpArgs;
-  // cursor-agent only accepts --mode plan|ask; agent mode is the default.
-  if (mode === "agent") return acpArgs;
-  return [...acpArgs.slice(0, i + 1), "--mode", mode, ...acpArgs.slice(i + 1)];
-}
-
-function acpArgsWithWorkspace(acpArgs: string[], workspaceDir: string): string[] {
-  const i = acpArgs.indexOf("acp");
-  if (i === -1) return acpArgs;
-  return [...acpArgs.slice(0, i), "--workspace", workspaceDir, ...acpArgs.slice(i)];
-}
-
 function extractModelFromCmdArgs(cmdArgs: string[]): string | undefined {
   const i = cmdArgs.indexOf("--model");
   return i >= 0 && i + 1 < cmdArgs.length ? cmdArgs[i + 1] : undefined;
 }
 
-function extractModeFromCmdArgs(cmdArgs: string[]): CursorExecutionMode {
+function extractModeFromCmdArgs(cmdArgs: string[]): CursorExecutionMode | undefined {
   const i = cmdArgs.indexOf("--mode");
   const m =
     i >= 0 && i + 1 < cmdArgs.length ? cmdArgs[i + 1] : undefined;
   if (m === "agent" || m === "ask" || m === "plan") return m;
-  return "ask";
+  return undefined;
 }
 
 /** Private CLI config for one run. Session files stay out of the account folder. */
-function openRunConfig(accountDir?: string): RunConfigDir | undefined {
-  if (!accountDir) return undefined;
-  return createRunConfigDir(accountDir);
-}
-
-function applyRunConfigEnv(
-  env: Record<string, string | undefined>,
-  workspaceDir: string,
-  effectiveChatOnly: boolean,
+function openRunConfig(
+  provider: AgentProvider,
   accountDir?: string,
-  runConfigDir?: string,
-): void {
-  const cursorConfig = runConfigDir ?? accountDir;
-  if (effectiveChatOnly) {
-    Object.assign(env, getChatOnlyEnvOverrides(workspaceDir, cursorConfig));
-  } else if (cursorConfig) {
-    env.CURSOR_CONFIG_DIR = cursorConfig;
-  }
-  if (accountDir) applyAccountCliAuthEnv(env, accountDir);
-  if (runConfigDir) env.CURSOR_CONFIG_DIR = runConfigDir;
+): RunConfigDir | undefined {
+  if (!accountDir) return undefined;
+  return provider.openRunConfig(accountDir);
 }
 
 function acpInvocation(
+  provider: AgentProvider,
   config: BridgeConfig,
   workspaceDir: string,
   effectiveChatOnly: boolean,
   cmdArgs: string[],
   configDir?: string,
   runConfigDir?: string,
-): {
-  args: string[];
-  env: Record<string, string | undefined>;
-  model?: string;
-} {
+): AcpLaunch & { model?: string } {
   const model = extractModelFromCmdArgs(cmdArgs);
-  const mode = extractModeFromCmdArgs(cmdArgs);
-  let args = acpArgsWithWorkspace(config.acpArgs, workspaceDir);
-  args = model ? acpArgsWithModel(args, model) : args;
-  args = acpArgsWithMode(args, mode);
-  const env = { ...config.acpEnv };
-  applyRunConfigEnv(env, workspaceDir, effectiveChatOnly, configDir, runConfigDir);
-  return { args, env, model };
+  // buildAgentFixedArgs omits --mode for agent mode. The Cursor path has
+  // always read a missing flag as ask; Claude reads it as agent.
+  const mode =
+    extractModeFromCmdArgs(cmdArgs) ??
+    (provider.id === "cursor" ? "ask" : "agent");
+  const launch = provider.acpLaunch({
+    config,
+    workspaceDir,
+    effectiveChatOnly,
+    mode,
+    model,
+    accountDir: configDir,
+    runConfigDir,
+    loadContext: true,
+  });
+  return { ...launch, model };
 }
 
 function releaseAgentRun(
+  provider: AgentProvider,
   configDir: string | undefined,
   tempDir: string | undefined,
   runConfig?: RunConfigDir,
 ): void {
-  cacheTokenForAccount(configDir);
+  if (configDir) provider.afterRun?.(configDir);
   runConfig?.dispose();
   if (!tempDir) return;
   try {
@@ -136,10 +102,17 @@ export type AgentPromptInput = string | AcpPromptInput;
 
 function shouldUseAcp(
   config: BridgeConfig,
+  provider: AgentProvider,
   prompt: AgentPromptInput | undefined,
 ): prompt is AgentPromptInput {
   if (prompt === undefined) return false;
-  return config.useAcp || Array.isArray(prompt);
+  return config.useAcp || Array.isArray(prompt) || !provider.supportsCliPath;
+}
+
+function assertCliPath(provider: AgentProvider): void {
+  if (!provider.supportsCliPath) {
+    throw new Error(`${provider.label} runs need an ACP prompt`);
+  }
 }
 
 export function runAgentSync(
@@ -154,18 +127,20 @@ export function runAgentSync(
   modelDisplayName?: string,
 ): Promise<AgentRunResult> {
   syncDisabledMcpForWorkspace(config, workspaceDir);
-  const runConfig = openRunConfig(configDir);
+  const provider = providerForConfigDir(configDir);
+  const runConfig = openRunConfig(provider, configDir);
   const settle = (out: AgentRunResult) => {
-    releaseAgentRun(configDir, tempDir, runConfig);
+    releaseAgentRun(provider, configDir, tempDir, runConfig);
     return out;
   };
   const fail = (err: unknown) => {
-    releaseAgentRun(configDir, tempDir, runConfig);
+    releaseAgentRun(provider, configDir, tempDir, runConfig);
     throw err;
   };
   try {
-    if (shouldUseAcp(config, stdinPrompt)) {
+    if (shouldUseAcp(config, provider, stdinPrompt)) {
       const invocation = acpInvocation(
+        provider,
         config,
         workspaceDir,
         effectiveChatOnly,
@@ -173,7 +148,7 @@ export function runAgentSync(
         configDir,
         runConfig?.dir,
       );
-      return runAcpSync(config.acpCommand, invocation.args, stdinPrompt, {
+      return runAcpSync(invocation.command, invocation.args, stdinPrompt, {
         cwd: workspaceDir,
         timeoutMs: config.timeoutMs,
         env: invocation.env,
@@ -182,12 +157,16 @@ export function runAgentSync(
         strictModel: config.strictModel,
         requestTimeoutMs: config.timeoutMs,
         spawnOptions: config.acpSpawnOptions,
-        skipAuthenticate: config.acpSkipAuthenticate,
+        skipAuthenticate: invocation.skipAuthenticate,
+        authMethodId: invocation.authMethodId,
+        sessionModeId: invocation.sessionModeId,
+        mcpServers: invocation.mcpServers,
         rawDebug: config.acpRawDebug,
         autoApprovePermissions: config.force,
         signal,
       }).then(settle, fail);
     }
+    assertCliPath(provider);
     return run(config.agentBin, cmdArgs, {
       cwd: workspaceDir,
       timeoutMs: config.timeoutMs,
@@ -203,7 +182,7 @@ export function runAgentSync(
       signal,
     }).then(settle, fail);
   } catch (err) {
-    releaseAgentRun(configDir, tempDir, runConfig);
+    releaseAgentRun(provider, configDir, tempDir, runConfig);
     throw err;
   }
 }
@@ -225,18 +204,20 @@ export function runAgentStream(
   onContextWindowUsage?: (usage: ContextWindowUsage) => void,
 ): Promise<{ code: number; stderr: string }> {
   syncDisabledMcpForWorkspace(config, workspaceDir);
-  const runConfig = openRunConfig(configDir);
+  const provider = providerForConfigDir(configDir);
+  const runConfig = openRunConfig(provider, configDir);
   const settle = (result: { code: number; stderr: string }) => {
-    releaseAgentRun(configDir, tempDir, runConfig);
+    releaseAgentRun(provider, configDir, tempDir, runConfig);
     return result;
   };
   const fail = (err: unknown) => {
-    releaseAgentRun(configDir, tempDir, runConfig);
+    releaseAgentRun(provider, configDir, tempDir, runConfig);
     throw err;
   };
   try {
-    if (shouldUseAcp(config, stdinPrompt)) {
+    if (shouldUseAcp(config, provider, stdinPrompt)) {
       const invocation = acpInvocation(
+        provider,
         config,
         workspaceDir,
         effectiveChatOnly,
@@ -245,7 +226,7 @@ export function runAgentStream(
         runConfig?.dir,
       );
       return runAcpStream(
-        config.acpCommand,
+        invocation.command,
         invocation.args,
         stdinPrompt,
         {
@@ -257,7 +238,10 @@ export function runAgentStream(
           strictModel: config.strictModel,
           requestTimeoutMs: config.timeoutMs,
           spawnOptions: config.acpSpawnOptions,
-          skipAuthenticate: config.acpSkipAuthenticate,
+          skipAuthenticate: invocation.skipAuthenticate,
+          authMethodId: invocation.authMethodId,
+          sessionModeId: invocation.sessionModeId,
+        mcpServers: invocation.mcpServers,
           rawDebug: config.acpRawDebug,
           autoApprovePermissions: config.force,
           signal,
@@ -267,6 +251,7 @@ export function runAgentStream(
         onContextWindowUsage,
       ).then(settle, fail);
     }
+    assertCliPath(provider);
     return runStreaming(config.agentBin, cmdArgs, {
       cwd: workspaceDir,
       timeoutMs: config.timeoutMs,
@@ -283,7 +268,7 @@ export function runAgentStream(
       signal,
     }).then(settle, fail);
   } catch (err) {
-    releaseAgentRun(configDir, tempDir, runConfig);
+    releaseAgentRun(provider, configDir, tempDir, runConfig);
     throw err;
   }
 }
@@ -306,10 +291,12 @@ export async function startAgentToolSession(opts: {
     throw new Error("Structured tool passthrough requires ACP mode");
   }
   syncDisabledMcpForWorkspace(opts.config, opts.workspaceDir);
-  const runConfig = openRunConfig(opts.configDir);
+  const provider = providerForConfigDir(opts.configDir);
+  const runConfig = openRunConfig(provider, opts.configDir);
   let invocation;
   try {
     invocation = acpInvocation(
+      provider,
       opts.config,
       opts.workspaceDir,
       opts.effectiveChatOnly,
@@ -325,16 +312,19 @@ export async function startAgentToolSession(opts: {
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    releaseAgentRun(opts.configDir, opts.tempDir, runConfig);
+    releaseAgentRun(provider, opts.configDir, opts.tempDir, runConfig);
   };
   const session = new AcpToolSession({
-    command: opts.config.acpCommand,
+    command: invocation.command,
     args: invocation.args,
     cwd: opts.workspaceDir,
     env: invocation.env,
     timeoutMs: opts.config.timeoutMs,
     spawnOptions: opts.config.acpSpawnOptions,
-    skipAuthenticate: opts.config.acpSkipAuthenticate,
+    skipAuthenticate: invocation.skipAuthenticate,
+    authMethodId: invocation.authMethodId,
+    sessionModeId: invocation.sessionModeId,
+        mcpServers: invocation.mcpServers,
     rawDebug: opts.config.acpRawDebug,
     signal: opts.signal,
     modelCandidates: [

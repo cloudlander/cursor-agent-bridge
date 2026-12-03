@@ -696,6 +696,51 @@ dialog::backdrop {
   justify-content: space-between;
 }
 
+.claude-dialog { max-width: 560px; }
+.claude-dialog::backdrop { background: rgba(1, 4, 9, 0.72); }
+.claude-field { margin-bottom: 12px; }
+.claude-field label { display: block; font-size: 12px; margin-bottom: 4px; color: var(--muted); }
+.claude-field label .mono { font-size: 11px; opacity: 0.7; margin-left: 6px; }
+.claude-field input[type="text"],
+.claude-field input[type="password"],
+.claude-field select,
+.claude-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 13px;
+}
+.claude-field textarea { min-height: 56px; resize: vertical; }
+.claude-hint { font-size: 11px; margin: 4px 0 10px; }
+.claude-advanced { margin: 4px 0 14px; }
+.claude-advanced summary { cursor: pointer; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+.claude-error { color: var(--red); font-size: 12px; margin: 0 0 10px; white-space: pre-wrap; word-break: break-word; }
+.claude-error:empty { display: none; }
+.claude-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.claude-steps { list-style: none; margin: 0 0 12px; padding: 0; }
+.claude-steps li { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; font-size: 13px; color: var(--muted); }
+.claude-steps li.active { color: var(--text); }
+.claude-steps li.done { color: var(--green, #3fb950); }
+.claude-steps li.failed { color: var(--red); }
+.claude-steps .mark { width: 1.2em; text-align: center; }
+.claude-log {
+  max-height: 140px;
+  overflow: auto;
+  margin: 0 0 12px;
+  padding: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
 .popup-overlay {
   position: fixed;
   inset: 0;
@@ -2852,7 +2897,10 @@ body.chat-right-panel-dragging * {
   max-width: min(420px, 42vw);
 }
 .chat-account-visible {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   width: 100%;
   font-size: 11px;
   line-height: 1.4;
@@ -2865,6 +2913,8 @@ body.chat-right-panel-dragging * {
   border-radius: 6px;
   background: var(--bg);
 }
+.chat-provider-icon { display: inline-flex; flex: none; align-items: center; }
+.chat-model-options { display: contents; }
 .chat-account-wrap.multi-account .chat-account-visible {
   padding-left: 28px;
   padding-right: 28px;
@@ -2911,6 +2961,7 @@ body.chat-right-panel-dragging * {
 .chat-suggestion-icon { flex-shrink: 0; }
 
 /* ───── messages ───── */
+.chat-msg-run { font-size: 11px; color: var(--dim); align-self: center; margin-right: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: default; }
 .chat-msg-time { font-size: 11px; color: var(--dim); align-self: center; margin-left: 4px; font-variant-numeric: tabular-nums; cursor: default; }
 .chat-msg-actions { opacity: 0; }
 .chat-msg:hover .chat-msg-actions { opacity: 1; }

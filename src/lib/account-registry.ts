@@ -1,6 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import {
+  isVerifiedClaudeAccountDir,
+  readClaudeAccount,
+} from "./claude-account-store.js";
 import type { BridgeConfig } from "./config.js";
 import {
   collapseDuplicateAccountDirs,
@@ -25,6 +29,7 @@ export function isConfigDirsEnvPinned(): boolean {
 }
 
 function isAuthenticatedAccountDir(dir: string): boolean {
+  if (isVerifiedClaudeAccountDir(dir)) return true;
   const configFile = path.join(dir, "cli-config.json");
   if (!fs.existsSync(configFile)) return false;
   try {
@@ -167,12 +172,32 @@ export function findDuplicateAuthError(
   return undefined;
 }
 
+/** Claude accounts are the same when their credential fingerprints match. */
+export function findDuplicateClaudeAccountError(
+  config: BridgeConfig,
+  newDir: string,
+  fingerprint: string | undefined,
+): string | undefined {
+  if (!fingerprint) return undefined;
+  const newResolved = path.resolve(newDir);
+  for (const d of allKnownConfigDirs(config)) {
+    if (path.resolve(d) === newResolved) continue;
+    const other = readClaudeAccount(d);
+    if (other?.fingerprint === fingerprint) {
+      return `This Claude Code credential is already added (${other.label})`;
+    }
+  }
+  return undefined;
+}
+
 export function registerAccountInBridge(
   config: BridgeConfig,
   configDir: string,
 ): { ok: true } | { ok: false; error: string } {
-  const auth = readCursorCliAuth(configDir);
-  const dup = findDuplicateAuthError(config, configDir, auth);
+  const claude = readClaudeAccount(configDir);
+  const dup = claude
+    ? findDuplicateClaudeAccountError(config, configDir, claude.fingerprint)
+    : findDuplicateAuthError(config, configDir, readCursorCliAuth(configDir));
   if (dup) {
     if (isManagedAccountDir(configDir)) {
       try {
@@ -219,7 +244,7 @@ export function removeManagedAccount(
   if (config.configDirs.length <= 1) {
     return {
       ok: false,
-      error: "Cannot remove the only configured Cursor account",
+      error: "Cannot remove the only configured account",
     };
   }
 

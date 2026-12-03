@@ -1,4 +1,5 @@
 import {
+  type AcpMcpServer,
   AcpConnection,
   resolvePermissionOption,
   type AcpConnectionOptions,
@@ -42,6 +43,10 @@ export type AcpToolSessionOptions = {
   timeoutMs: number;
   spawnOptions?: { windowsVerbatimArguments?: boolean };
   skipAuthenticate?: boolean;
+  authMethodId?: string;
+  sessionModeId?: string;
+  /** Extra MCP servers for `session/new`, ahead of the client-tool bridge. */
+  mcpServers?: readonly AcpMcpServer[];
   rawDebug?: boolean;
   signal?: AbortSignal;
   modelCandidates?: string[];
@@ -123,18 +128,22 @@ export class AcpToolSession {
       const initialized = await this.#connection.initialize();
       if (initialized.agentCapabilities?.mcpCapabilities?.http !== true) {
         throw new Error(
-          "Installed Cursor ACP agent does not support HTTP MCP servers",
+          "Installed ACP agent does not support HTTP MCP servers",
         );
       }
       if (!this.#opts.skipAuthenticate) {
-        await this.#connection.authenticate();
+        await this.#connection.authenticate(this.#opts.authMethodId || undefined);
       }
       const session = await this.#connection.newSession(this.#opts.cwd, [
+        ...(this.#opts.mcpServers ?? []),
         this.bridge.mcpServer,
       ]);
       this.#sessionId = session.sessionId;
       if (!this.#sessionId) throw new Error("ACP session/new returned no sessionId");
       await this.#setModel(session);
+      if (this.#opts.sessionModeId) {
+        await this.#connection.setSessionMode(this.#sessionId, this.#opts.sessionModeId);
+      }
       this.#armTtl();
       const promptTurn = this.#connection.prompt(this.#sessionId, prompt, 0);
       void promptTurn.catch(() => undefined);

@@ -6,15 +6,20 @@ import {
   resolveAllowedAccountConfigDir,
 } from "../account-config-dir.js";
 import {
+  fetchAcpSessionCatalog,
   filterCliModelsForAcpCatalog,
   getCachedAcpAvailableModels,
   type AcpModelCacheRef,
 } from "../acp-model-catalog.js";
+import type { AcpSessionChoice } from "../acp-model.js";
 import type { BridgeConfig } from "../config.js";
 import type { CursorCliModel } from "../cursor-cli.js";
 import { listCursorCliModels } from "../cursor-cli.js";
 import { json } from "../http.js";
 import { getAnthropicModelAliases } from "../model-map.js";
+import { listAccountConfigDirs } from "../account-pool.js";
+import { providerForConfigDir } from "../providers/registry.js";
+import { CLAUDE_MODEL_PREFIX } from "../v1-model-route.js";
 
 const MODEL_CACHE_TTL_MS = 5 * 60_000;
 
@@ -59,22 +64,30 @@ export type HandleModelsOpts = {
   filterForAcpCatalog?: boolean;
   /** List models for a specific account config directory (web chat). */
   configDir?: string;
+  /** `GET /v1/models`: also list `claude/<id>` rows from a Claude Code account. */
+  includeClaude?: boolean;
 };
+
+/**
+ * First enabled Cursor account. The host CLI login is adopted into the pool as an
+ * account, so catalogs never need the global CLI environment; `undefined` only when
+ * the pool has no enabled Cursor account.
+ */
+function defaultCursorAccountDir(): string | undefined {
+  return listAccountConfigDirs("cursor")[0];
+}
 
 export async function getCachedCursorModels(
   config: BridgeConfig,
   modelCacheRef: ModelCacheRef,
-  configDir?: string,
+  requestedConfigDir?: string,
 ): Promise<CursorCliModel[]> {
+  const configDir = requestedConfigDir ?? defaultCursorAccountDir();
   const bucket = bucketFor(modelCacheRef, configDir);
   const now = Date.now();
   if (!bucket.current || now - bucket.current.at > MODEL_CACHE_TTL_MS) {
     if (!bucket.inflight) {
-      bucket.inflight = listCursorCliModels({
-        agentBin: config.agentBin,
-        timeoutMs: 60_000,
-        configDir: configDir ? path.resolve(configDir) : undefined,
-      }).then(
+      bucket.inflight = listAccountModels(config, configDir).then(
         (models) => {
           if (models.length > 0) {
             bucket.current = { at: Date.now(), models };
@@ -91,6 +104,31 @@ export async function getCachedCursorModels(
     await bucket.inflight;
   }
   return bucket.current?.models ?? [];
+}
+
+/** Effort/fast selects last reported by each Claude account's session, by resolved dir. */
+const claudeChoicesByDir = new Map<string, AcpSessionChoice[]>();
+
+/** Cursor lists with `agent --list-models`; Claude Code from its ACP session catalog. */
+function listAccountModels(
+  config: BridgeConfig,
+  configDir?: string,
+): Promise<CursorCliModel[]> {
+  if (providerForConfigDir(configDir).id === "claude") {
+    return fetchAcpSessionCatalog(config, config.workspace, configDir).then(
+      ({ models, choices }) => {
+        if (configDir && models.length > 0) {
+          claudeChoicesByDir.set(path.resolve(configDir), choices);
+        }
+        return models.map((row) => ({ id: row.modelId, name: row.name }));
+      },
+    );
+  }
+  return listCursorCliModels({
+    agentBin: config.agentBin,
+    timeoutMs: 60_000,
+    configDir: configDir ? path.resolve(configDir) : undefined,
+  });
 }
 
 /** Parse optional `configDir` query for GET /api/agent/models. */
@@ -120,8 +158,38 @@ export async function handleModels(
     acpModelCacheRef,
     filterForAcpCatalog,
     configDir,
+    includeClaude,
   } = opts;
-  let models = await getCachedCursorModels(config, modelCacheRef, configDir);
+  const provider = providerForConfigDir(configDir);
+  const catalogDir = configDir ?? defaultCursorAccountDir();
+  let models: CursorCliModel[];
+  try {
+    models = await getCachedCursorModels(config, modelCacheRef, catalogDir);
+  } catch (err) {
+    // A Claude-only deployment has no usable Cursor catalog; still list `claude/<id>`.
+    if (!includeClaude) throw err;
+    models = [];
+  }
+  if (provider.id === "claude") {
+    json(res, 200, {
+      object: "list",
+      provider: provider.id,
+      modes: provider.modes,
+      capabilities: {
+        modes: provider.modes,
+        options: configDir
+          ? (claudeChoicesByDir.get(path.resolve(configDir)) ?? [])
+          : [],
+      },
+      data: models.map((m) => ({
+        id: m.id,
+        object: "model" as const,
+        owned_by: "anthropic" as const,
+        name: m.name,
+      })),
+    });
+    return;
+  }
   if (
     filterForAcpCatalog &&
     config.useAcp &&
@@ -133,7 +201,7 @@ export async function handleModels(
         config,
         config.workspace,
         acpModelCacheRef,
-        configDir,
+        catalogDir,
       );
       models = filterCliModelsForAcpCatalog(models, acpModels);
     } catch {
@@ -155,8 +223,38 @@ export async function handleModels(
     name: a.name,
   }));
 
+  const claudeModels = includeClaude
+    ? await listClaudeRoutedModels(config, modelCacheRef)
+    : [];
+
   json(res, 200, {
     object: "list",
-    data: [...cursorModels, ...anthropicAliases],
+    ...(configDir
+      ? {
+          provider: provider.id,
+          capabilities: { modes: provider.modes, options: [] },
+        }
+      : {}),
+    data: [...cursorModels, ...anthropicAliases, ...claudeModels],
   });
+}
+
+/** Claude Code models as `claude/<id>`; empty when there is no account or its catalog fails. */
+async function listClaudeRoutedModels(
+  config: BridgeConfig,
+  modelCacheRef: ModelCacheRef,
+) {
+  const dir = listAccountConfigDirs("claude")[0];
+  if (!dir) return [];
+  try {
+    const models = await getCachedCursorModels(config, modelCacheRef, dir);
+    return models.map((m) => ({
+      id: `${CLAUDE_MODEL_PREFIX}${m.id}`,
+      object: "model" as const,
+      owned_by: "anthropic" as const,
+      name: m.name,
+    }));
+  } catch {
+    return [];
+  }
 }

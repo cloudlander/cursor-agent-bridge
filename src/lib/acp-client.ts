@@ -8,6 +8,8 @@ import * as readline from "node:readline";
 import { spawn } from "node:child_process";
 import { debuglog } from "node:util";
 
+import { isAcpServerStatusChunk, type AcpMcpServer } from "./acp-connection.js";
+
 import {
   permissionOption,
   type AcpPermissionParams,
@@ -31,6 +33,7 @@ import {
   matchCliModelToAcpCatalog,
   shouldRejectUnresolvedAcpModel,
 } from "./acp-model-match.js";
+import { buildAcpSpawnEnv } from "./acp-spawn.js";
 import { trackChildProcess } from "./process.js";
 import { DETACH_CHILDREN, killProcessTree } from "./process-tree-kill.js";
 
@@ -81,6 +84,12 @@ export type AcpRunOptions = AcpModelOptions & {
   spawnOptions?: { windowsVerbatimArguments?: boolean };
   /** When true, skip authenticate step (use when pre-authenticated via --api-key or agent login). */
   skipAuthenticate?: boolean;
+  /** ACP `authenticate` method (default `cursor_login`). */
+  authMethodId?: string;
+  /** Selected with `session/set_mode` after `session/new` when set. */
+  sessionModeId?: string;
+  /** Passed to `session/new` (default none: the agent loads its own MCP config). */
+  mcpServers?: readonly AcpMcpServer[];
   /** When true, log every raw JSON-RPC line from ACP stdout (very verbose). */
   rawDebug?: boolean;
   /** When aborted, the ACP child is killed (same as CLI path). */
@@ -107,44 +116,6 @@ export type AcpStreamResult = {
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
-
-/** Avoid passing the entire parent environment into ACP children (may contain unrelated secrets). */
-function buildAcpSpawnEnv(
-  extra?: Record<string, string | undefined>,
-): NodeJS.ProcessEnv {
-  const inheritKeys = [
-    "PATH",
-    "PATHEXT",
-    "SystemRoot",
-    "WINDIR",
-    "COMSPEC",
-    "TEMP",
-    "TMP",
-    "USERPROFILE",
-    "USERNAME",
-    "HOME",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "PROGRAMDATA",
-    "PUBLIC",
-    "NODE_OPTIONS",
-  ];
-  const out: NodeJS.ProcessEnv = {};
-  for (const k of inheritKeys) {
-    const v = process.env[k];
-    if (v !== undefined) out[k] = v;
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) {
-      if (v !== undefined) out[k] = v;
-    }
-  }
-  return out;
-}
 
 type AcpParsedMsg = {
   id?: number;
@@ -227,7 +198,11 @@ function handleAcpNotification(
     const text = extractAcpUpdateText(content);
     const sessionUpdate = update?.sessionUpdate;
     if (sessionUpdate === "agent_message_chunk" && text) {
-      opts.onAgentTextChunk?.(text);
+      if (isAcpServerStatusChunk(update)) {
+        debugAcp("MCP server status: %s", text.trim());
+      } else {
+        opts.onAgentTextChunk?.(text);
+      }
     } else if (sessionUpdate === "agent_thought_chunk" && text) {
       opts.onAgentThoughtChunk?.(text);
     } else if (
@@ -349,6 +324,33 @@ function configureAcpModel(
       pending,
       requestTimeoutMs,
     ),
+  );
+}
+
+function setAcpSessionMode(
+  stdin: NodeJS.WritableStream,
+  nextId: { current: number },
+  pending: Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (err: Error) => void;
+      timerId?: ReturnType<typeof setTimeout>;
+    }
+  >,
+  requestTimeoutMs: number,
+  sessionId: string,
+  modeId: string | undefined,
+): Promise<unknown> {
+  if (!modeId) return Promise.resolve(undefined);
+  debugAcp("ACP step: session/set_mode %s", modeId);
+  return sendRequest(
+    stdin,
+    nextId,
+    "session/set_mode",
+    { sessionId, modeId },
+    pending,
+    requestTimeoutMs,
   );
 }
 
@@ -547,7 +549,7 @@ export function runAcpSync(
         if (!opts.skipAuthenticate) {
           debugAcp("ACP step: authenticate");
           await sendRequest(child.stdin, nextId, "authenticate", {
-            methodId: "cursor_login",
+            methodId: opts.authMethodId || "cursor_login",
           }, pending, requestTimeoutMs);
         } else {
           debugAcp("ACP step: authenticate (skipped, pre-authenticated)");
@@ -558,7 +560,7 @@ export function runAcpSync(
           child.stdin,
           nextId,
           "session/new",
-          { cwd: opts.cwd, mcpServers: [] },
+          { cwd: opts.cwd, mcpServers: opts.mcpServers ?? [] },
           pending,
           requestTimeoutMs,
         )) as ({ sessionId?: string } & AcpSessionModelState) | undefined;
@@ -576,6 +578,14 @@ export function runAcpSync(
           sessionId,
           opts,
           sessionResult,
+        );
+        await setAcpSessionMode(
+          child.stdin,
+          nextId,
+          pending,
+          requestTimeoutMs,
+          sessionId,
+          opts.sessionModeId,
         );
 
         debugAcp("ACP step: session/prompt");
@@ -739,7 +749,7 @@ export function runAcpStream(
         if (!opts.skipAuthenticate) {
           debugAcp("ACP step: authenticate");
           await sendRequest(child.stdin, nextId, "authenticate", {
-            methodId: "cursor_login",
+            methodId: opts.authMethodId || "cursor_login",
           }, pending, requestTimeoutMs);
         } else {
           debugAcp("ACP step: authenticate (skipped, pre-authenticated)");
@@ -750,7 +760,7 @@ export function runAcpStream(
           child.stdin,
           nextId,
           "session/new",
-          { cwd: opts.cwd, mcpServers: [] },
+          { cwd: opts.cwd, mcpServers: opts.mcpServers ?? [] },
           pending,
           requestTimeoutMs,
         )) as ({ sessionId?: string } & AcpSessionModelState) | undefined;
@@ -768,6 +778,14 @@ export function runAcpStream(
           sessionId,
           opts,
           sessionResult,
+        );
+        await setAcpSessionMode(
+          child.stdin,
+          nextId,
+          pending,
+          requestTimeoutMs,
+          sessionId,
+          opts.sessionModeId,
         );
 
         debugAcp("ACP step: session/prompt");

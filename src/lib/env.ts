@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { isVerifiedClaudeAccountDir } from "./claude-account-store.js";
 import { collapseDuplicateAccountDirs } from "./cursor-account-snapshot.js";
 import type { CursorExecutionMode } from "./execution-mode.js";
 import { tryParseExecutionModeEnv } from "./execution-mode.js";
@@ -325,6 +326,7 @@ function resolveCmdFallback(
  * Auto-discovers configuration directories located inside ~/.cursor-api-proxy/accounts/
  */
 function isAuthenticatedAccountDir(dir: string): boolean {
+  if (isVerifiedClaudeAccountDir(dir)) return true;
   const configFile = path.join(dir, "cli-config.json");
   if (!fs.existsSync(configFile)) return false;
   try {

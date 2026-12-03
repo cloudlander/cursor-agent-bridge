@@ -32,6 +32,10 @@ import {
 } from "../request-log.js";
 import { recordProxyUsage } from "../token-usage.js";
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
+import { resolveClaudeModel } from "../claude-model.js";
+import { getProvider } from "../providers/registry.js";
+import { UnsupportedModeError } from "../providers/types.js";
+import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
 import { parseExecutionModeFromRequest } from "../execution-mode.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
 import {
@@ -145,12 +149,28 @@ export async function handleCompletions(
     return;
   }
 
-  const requested = normalizeModelId(body.model);
+  const route = routeV1Model(typeof body.model === "string" ? body.model : undefined);
+  if (!route.ok) {
+    json(res, route.status, {
+      error: {
+        message: route.message,
+        code: route.code,
+        type: "invalid_request_error",
+      },
+    });
+    return;
+  }
+  const claudeRoute = route.provider === "claude" ? route : undefined;
+  const requested = claudeRoute ? claudeRoute.model : normalizeModelId(body.model);
   const model = resolveModel(requested, lastRequestedModelRef, config);
-  const models = await getCachedCursorModels(config, modelCacheRef);
+  const models = await getCachedCursorModels(
+    config,
+    modelCacheRef,
+    claudeRoute?.catalogConfigDir,
+  );
   let decision;
   try {
-    decision = resolveModelForExecution({
+    decision = (claudeRoute ? resolveClaudeModel : resolveModelForExecution)({
       requested: model,
       defaultModel: config.defaultModel,
       availableCursorIds: models.map((m) => m.id),
@@ -168,8 +188,19 @@ export async function handleCompletions(
     return;
   }
 
+  const rejected = claudeModelRejection(route, decision);
+  if (rejected) {
+    json(res, rejected.status, {
+      error: {
+        message: rejected.message,
+        code: rejected.code,
+        type: "invalid_request_error",
+      },
+    });
+    return;
+  }
   const cursorModel = decision.final;
-  rememberResolvedModel(cursorModel, lastRequestedModelRef);
+  if (!claudeRoute) rememberResolvedModel(cursorModel, lastRequestedModelRef);
   logModelResolution(config.verbose, decision);
   const displayModel =
     decision.requestedWasDefault && config.defaultModel !== "default"
@@ -197,6 +228,18 @@ export async function handleCompletions(
     stop: body.stop,
     maxTokens: body.max_tokens,
   });
+
+  if (claudeRoute && !getProvider("claude").modes.includes(mode)) {
+    const error = new UnsupportedModeError(getProvider("claude").label, mode);
+    json(res, 400, {
+      error: {
+        message: error.message,
+        code: error.code,
+        type: "invalid_request_error",
+      },
+    });
+    return;
+  }
 
   const effectiveChatOnly =
     mode === "ask"
@@ -273,7 +316,7 @@ export async function handleCompletions(
   const streamMeta = { id, created, model: displayModel };
 
   if (body.stream) {
-    const configDir = getNextAccountConfigDir();
+    const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
     const streamStart = Date.now();
@@ -373,7 +416,7 @@ export async function handleCompletions(
     return;
   }
 
-  const configDir = getNextAccountConfigDir();
+  const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
   logAccountAssigned(configDir);
   reportRequestStart(configDir);
   const syncStart = Date.now();

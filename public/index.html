@@ -35,6 +35,7 @@
           Complete OAuth in your browser (same flow as <span class="mono">cursor-api-proxy login</span>).
         </p>
         <button type="button" class="btn primary" id="agent-login-btn">Sign in with Cursor</button>
+        <button type="button" class="btn" id="claude-account-gate-btn">Use Claude Code instead</button>
         <p id="login-gate-error" class="muted-text" style="margin: 12px 0 0; font-size: 12px; color: var(--red);"></p>
       </div>
     </div>
@@ -98,9 +99,10 @@
 
     <section class="card" style="margin-bottom: 16px;">
       <div class="card-head">
-        <span>Cursor accounts</span>
+        <span>Agent accounts</span>
         <div class="actions">
-          <button type="button" class="btn small primary" id="cursor-account-add-btn">Add new</button>
+          <button type="button" class="btn small" id="claude-account-add-btn">Add Claude Code</button>
+          <button type="button" class="btn small primary" id="cursor-account-add-btn">Add Cursor</button>
           <span class="muted-text mono" id="cursor-account-summary" style="font-size: 12px; text-transform: none; letter-spacing: 0;"></span>
         </div>
       </div>
@@ -185,6 +187,53 @@
         </div>
       </div>
       <p id="agent-oauth-wait" class="muted-text" style="font-size: 12px; margin-top: 12px;"></p>
+    </div>
+  </dialog>
+
+  <dialog id="claude-account-dialog" class="oauth-dialog claude-dialog">
+    <div class="card-head" style="border-radius: 10px 10px 0 0;">
+      <span>Add Claude Code account</span>
+      <button type="button" class="btn small" id="claude-account-close">Close</button>
+    </div>
+    <div class="card-body">
+      <form id="claude-account-form" autocomplete="off" novalidate>
+        <div class="claude-field">
+          <label for="claude-profile">Sign-in method</label>
+          <select id="claude-profile"></select>
+          <p class="muted-text claude-hint" id="claude-profile-hint"></p>
+        </div>
+        <div id="claude-fields"></div>
+        <details class="claude-advanced">
+          <summary>Advanced settings</summary>
+          <div id="claude-advanced-fields"></div>
+        </details>
+        <div class="claude-field">
+          <label for="claude-label">Display name</label>
+          <input type="text" id="claude-label" maxlength="80" placeholder="Claude Code (work)">
+        </div>
+        <div class="claude-field">
+          <label for="claude-name">Account folder</label>
+          <input type="text" id="claude-name" maxlength="64" class="mono">
+          <p class="muted-text claude-hint">Letters, numbers, dots and dashes. Created under <span class="mono">~/.cursor-api-proxy/accounts/</span>.</p>
+        </div>
+        <p class="muted-text claude-hint" id="claude-runtime-note"></p>
+        <p class="muted-text claude-hint">
+          Adding the account sends one short test message to Claude to check the credentials. Credentials are stored in the account folder (mode 0600) and are never shown again in full.
+        </p>
+        <p id="claude-form-error" class="claude-error"></p>
+        <div class="claude-actions">
+          <button type="submit" class="btn primary" id="claude-submit">Add account</button>
+        </div>
+      </form>
+      <div id="claude-progress" class="hidden">
+        <ol class="claude-steps" id="claude-steps"></ol>
+        <p id="claude-progress-note" class="muted-text claude-hint"></p>
+        <pre id="claude-log" class="claude-log hidden"></pre>
+        <p id="claude-progress-error" class="claude-error"></p>
+        <div class="claude-actions">
+          <button type="button" class="btn" id="claude-back">Back to form</button>
+        </div>
+      </div>
     </div>
   </dialog>
 

@@ -56,6 +56,7 @@ type ActiveGeneration = {
   contextWindowUsage?: ContextWindowUsage;
   startedAt: number;
   updatedAt: number;
+  runInfo?: string;
   /** First reasoning token. Think time runs until the first answer token. */
   reasoningStartedAt?: number;
   contentStartedAt?: number;
@@ -157,6 +158,7 @@ function schedulePersist(gen: ActiveGeneration): void {
       reasoning: gen.reasoning || undefined,
       streaming: gen.status === "running",
       error: gen.status === "error",
+      runInfo: gen.runInfo,
     }, gen.workspaceId).catch(() => undefined);
   }, 400);
 }
@@ -194,6 +196,7 @@ function flushPersist(
     error: gen.status === "error" ? gen.error : undefined,
     durationMs: timing?.durationMs,
     thinkMs: timing?.thinkMs,
+    runInfo: gen.runInfo,
   }, gen.workspaceId).catch(() => undefined);
 }
 
@@ -220,6 +223,7 @@ export function startWebGeneration(
   config: BridgeConfig,
   threadId: string,
   workspaceId = "default",
+  runInfo?: string,
 ): { signal: AbortSignal; existed: boolean } {
   const existing = active.get(threadId);
   if (existing?.status === "running") {
@@ -236,6 +240,7 @@ export function startWebGeneration(
     status: "running",
     startedAt: existing?.startedAt ?? now,
     updatedAt: now,
+    runInfo,
     abortController,
     listeners: new Set(),
     persistTimer: null,

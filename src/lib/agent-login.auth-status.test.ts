@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { BridgeConfig } from "./config.js";
 import { resolveAgentAuthStatus } from "./agent-login.js";
+import { writeClaudeAccount } from "./claude-account-store.js";
 
 describe("resolveAgentAuthStatus", () => {
   const prevHome = process.env.HOME;
@@ -63,5 +64,28 @@ describe("resolveAgentAuthStatus", () => {
 
     const status = resolveAgentAuthStatus(minimalConfig([]));
     expect(status.authenticated).toBe(true);
+  });
+  it("is authenticated by a verified Claude Code account alone", () => {
+    useIsolatedHome();
+    const dir = path.join(tmpHome, ".cursor-api-proxy", "accounts", "claude");
+    writeClaudeAccount(
+      dir,
+      { provider: "claude", label: "C", profile: "direct", verifiedAt: "2026-12-02T00:00:00Z" },
+      { ANTHROPIC_API_KEY: "sk-ant-test" },
+    );
+    const status = resolveAgentAuthStatus(minimalConfig([dir]));
+    expect(status).toMatchObject({ authenticated: true, hasClaudeAccount: true });
+  });
+
+  it("ignores an unverified Claude Code account", () => {
+    useIsolatedHome();
+    const dir = path.join(tmpHome, ".cursor-api-proxy", "accounts", "claude");
+    writeClaudeAccount(
+      dir,
+      { provider: "claude", label: "C", profile: "direct" },
+      { ANTHROPIC_API_KEY: "sk-ant-test" },
+    );
+    const status = resolveAgentAuthStatus(minimalConfig([dir]));
+    expect(status).toMatchObject({ authenticated: false, hasClaudeAccount: false });
   });
 });

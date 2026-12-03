@@ -476,6 +476,7 @@ One module resolves aliases, defaults, path resolution, platform fallbacks, and 
 | `CURSOR_BRIDGE_USE_ACP` | `true` | When `true`, uses ACP (Agent Client Protocol) over stdio (`agent acp`). Required for structured client-tool passthrough and avoids Windows argv limits. Set `false` for legacy argv/stdin prompt delivery. The installed agent must advertise HTTP MCP support. See [Cursor ACP docs](https://cursor.com/docs/cli/acp). Set `NODE_DEBUG=cursor-api-proxy:acp` to debug. |
 | `CURSOR_BRIDGE_ACP_SKIP_AUTHENTICATE` | auto | When `CURSOR_API_KEY` is set, skips the ACP authenticate step. Set to `true` to skip when using `agent login` instead. |
 | `CURSOR_BRIDGE_ACP_RAW_DEBUG` | `false` | When `1` or `true`, log raw JSON-RPC from ACP stdout (requires `NODE_DEBUG=cursor-api-proxy:acp`). |
+| `CURSOR_BRIDGE_CLAUDE_RUNTIME_DIR` | `~/.cursor-api-proxy/runtimes/claude` | Root of the Claude Code runtime (the pinned `@agentclientprotocol/claude-agent-acp` adapter, which bundles the `claude` CLI). Each version installs into `<dir>/<version>/`. See [docs/claude-provider.md](docs/claude-provider.md). |
 | `CURSOR_BRIDGE_AUTH_KEEPALIVE` | `true` | When the proxy runs idle, Cursor access tokens are only refreshed when the CLI starts. Set to `false` to disable the background timer that runs `agent status` per account before tokens expire (same 5-minute skew as the CLI). |
 | `CURSOR_BRIDGE_AUTH_KEEPALIVE_MS` | `240000` | Interval (ms) between auth keep-alive checks. |
 | `CURSOR_BRIDGE_AUTH_KEEPALIVE_SKEW_SEC` | `300` | Refresh when the access JWT expires within this many seconds (matches cursor-agent). |
@@ -556,6 +557,12 @@ npx cursor-api-proxy login account3
 ```
 
 When you start the proxy (`npx cursor-api-proxy`), it finds all accounts under that directory and adds them to the rotation pool.
+
+### Adding a Claude Code account
+
+In the dashboard, use **Add Claude Code** on the Agent accounts card. The form installs the Claude Code runtime on first use, verifies your credentials with one test message, then adds the account. See [docs/claude-provider.md](./docs/claude-provider.md).
+
+Use a Claude account from `/v1` by prefixing the model with `claude/` (for example `claude/sonnet`, `claude/opus-high`); `GET /v1/models` lists the ids. Plain model ids keep running on Cursor accounts. A Claude run also loads the workspace `AGENTS.md`, `alwaysApply` Cursor rules, Skills and enabled MCP servers.
 
 ### Disabling an account
 
