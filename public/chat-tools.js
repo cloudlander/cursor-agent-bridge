@@ -20,7 +20,14 @@
     error: '',
     openGroups: new Set(),
     closedGroups: new Set(),
+    /** Account the page shows (set by chat-app.js); MCP status is per account. */
+    account: window.chatActiveAccount || null,
+    /** Last data per account dir, so switching shows something at once. */
+    cache: new Map(),
   };
+
+  const accountDir = () => state.account?.configDir || '';
+  const isClaude = () => state.account?.provider === 'claude';
 
   function api(path, init) {
     const url = typeof bridgePath === 'function' ? bridgePath(path) : path;
@@ -103,43 +110,64 @@
     );
   }
 
-  function apply(data) {
-    if (!data) return;
+  /** `dir` is the account the data was requested for; a late answer for another account is dropped. */
+  function apply(data, dir = accountDir()) {
+    if (!data || dir !== accountDir()) return;
     state.data = { ...state.data, ...data };
+    state.cache.set(dir, state.data);
     state.error = '';
     syncToggle();
     if (state.open) render();
   }
 
   async function refresh() {
+    const dir = accountDir();
     try {
-      apply(await call('/api/tools', 'GET'));
+      apply(await call(`/api/tools${dir ? `?configDir=${encodeURIComponent(dir)}` : ''}`, 'GET'), dir);
     } catch (err) {
-      state.error = err.message || String(err);
-      if (state.open) render();
+      if (dir === accountDir()) {
+        state.error = err.message || String(err);
+        if (state.open) render();
+      }
     }
     schedulePoll();
   }
 
   async function checkNow() {
+    const dir = accountDir();
     try {
-      apply(await call('/api/tools/check', 'POST', {}));
+      apply(await call('/api/tools/check', 'POST', dir ? { configDir: dir } : {}), dir);
     } catch (err) {
-      state.error = err.message || String(err);
-      if (state.open) render();
+      if (dir === accountDir()) {
+        state.error = err.message || String(err);
+        if (state.open) render();
+      }
     }
     schedulePoll();
   }
 
   async function setEnabled(name, enabled) {
+    const dir = accountDir();
     try {
-      apply(await call('/api/tools/mcp/enabled', 'POST', { name, enabled }));
+      apply(await call('/api/tools/mcp/enabled', 'POST', { name, enabled, ...(dir ? { configDir: dir } : {}) }), dir);
     } catch (err) {
-      state.error = err.message || String(err);
-      render();
+      if (dir === accountDir()) {
+        state.error = err.message || String(err);
+        render();
+      }
     }
     schedulePoll();
   }
+
+  /** Switching account shows that account's MCP status: the Claude and Cursor agents differ. */
+  window.addEventListener('chat-account-change', e => {
+    state.account = e.detail || null;
+    state.data = state.cache.get(accountDir()) || null;
+    state.error = '';
+    syncToggle();
+    render();
+    void refresh();
+  });
 
   // ───────────────────────── skills editor ─────────────────────────
 
@@ -429,7 +457,7 @@
   }
 
   function checkedText(summary) {
-    if (summary?.checking) return 'Checking MCP servers…';
+    if (summary?.checking) return isClaude() ? 'Checking MCP servers with Claude Code…' : 'Checking MCP servers…';
     if (!summary?.checkedAt) return 'Not checked yet';
     const secs = Math.max(0, Math.round((Date.now() - summary.checkedAt) / 1000));
     const ago = secs < 60 ? `${secs}s` : `${Math.round(secs / 60)}m`;
@@ -475,12 +503,21 @@
         'div',
         { class: 'chat-tools-head' },
         h('h2', { class: 'chat-tools-heading' }, 'Tools'),
+        state.account
+          ? h('span', { class: 'chat-tools-tag', title: state.account.label || '' }, `${isClaude() ? 'Claude Code' : 'Cursor'}${state.account.label ? ` · ${state.account.label}` : ''}`)
+          : null,
         h('span', { class: 'chat-tools-meta muted-text' }, checkedText(summary)),
         h('button', { type: 'button', class: 'btn small', disabled: !!summary?.checking, onclick: () => void checkNow() }, 'Check now'),
       ),
       state.error ? h('div', { class: 'chat-tools-error' }, state.error) : null,
       h('h3', { class: 'chat-tools-section' }, `MCP servers (${mcp.length})`),
-      h('p', { class: 'chat-tools-hint muted-text' }, 'Checked servers are approved and loaded by the agent. Unchecked servers are not approved, not checked and not loaded.'),
+      h(
+        'p',
+        { class: 'chat-tools-hint muted-text' },
+        isClaude()
+          ? 'Status is what Claude Code reports for this account (claude mcp list). Checked servers are loaded by the agent; unchecked servers are not checked and not loaded. A server that needs authentication is signed in from the Plugins page: Configure, then choose this Claude account.'
+          : 'Checked servers are approved and loaded by the agent. Unchecked servers are not approved, not checked and not loaded.',
+      ),
       mcpList,
       h(
         'div',

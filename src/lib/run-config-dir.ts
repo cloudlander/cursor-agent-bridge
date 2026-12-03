@@ -21,6 +21,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { debuglog } from "node:util";
 
+import { writeFileAtomic } from "./plugins/store.js";
+
 const debugConfig = debuglog("cursor-api-proxy:config");
 
 /**
@@ -76,10 +78,51 @@ export function createRunConfigDir(sourceDir: string): RunConfigDir {
   return disposableDir(dir);
 }
 
+const CLAUDE_CREDENTIALS_FILE = ".credentials.json";
+
+function readMcpOAuth(dir: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, CLAUDE_CREDENTIALS_FILE), "utf8"));
+    const oauth = parsed?.mcpOAuth;
+    return oauth && typeof oauth === "object" && !Array.isArray(oauth) ? oauth : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Copy MCP OAuth entries a run created or refreshed (compared with `before`)
+ * from its private dir back into the account template. Claude rotates refresh
+ * tokens, and a login done in a private dir would otherwise vanish with it.
+ */
+function saveMcpOAuthToTemplate(
+  runDir: string,
+  templateDir: string,
+  before: Record<string, unknown>,
+): void {
+  const after = readMcpOAuth(runDir);
+  const changed = Object.keys(after).filter(
+    (key) => JSON.stringify(after[key]) !== JSON.stringify(before[key]),
+  );
+  if (!changed.length) return;
+  const file = path.join(templateDir, CLAUDE_CREDENTIALS_FILE);
+  let credentials: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) credentials = parsed;
+  } catch {
+    /* no template credentials yet */
+  }
+  const merged = { ...readMcpOAuth(templateDir) };
+  for (const key of changed) merged[key] = after[key];
+  writeFileAtomic(file, JSON.stringify({ ...credentials, mcpOAuth: merged }, null, 2), 0o600);
+}
+
 /**
  * A private `CLAUDE_CONFIG_DIR` for one Claude Code run, seeded from the
  * account's `claude-home/` template. Claude writes `.claude.json`, session
- * transcripts and `projects/` there; all of it is deleted with the run.
+ * transcripts and `projects/` there; all of it is deleted with the run,
+ * except MCP OAuth tokens, which go back to the template.
  */
 export function createClaudeRunConfigDir(templateDir: string): RunConfigDir {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-proxy-config-"));
@@ -90,16 +133,24 @@ export function createClaudeRunConfigDir(templateDir: string): RunConfigDir {
       debugConfig("claude run config dir: cannot copy %s: %s", templateDir, String(error));
     }
   }
-  return disposableDir(dir);
+  const before = readMcpOAuth(dir);
+  return disposableDir(dir, () => {
+    try {
+      saveMcpOAuthToTemplate(dir, templateDir, before);
+    } catch (error) {
+      debugConfig("claude run config dir: cannot save MCP OAuth: %s", String(error));
+    }
+  });
 }
 
-function disposableDir(dir: string): RunConfigDir {
+function disposableDir(dir: string, beforeRemove?: () => void): RunConfigDir {
   let disposed = false;
   return {
     dir,
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      beforeRemove?.();
       try {
         fs.rmSync(dir, { recursive: true, force: true });
       } catch {

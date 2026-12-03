@@ -213,6 +213,23 @@ function buildResult(
   };
 }
 
+/** What differs between agents when running `mcp login` for one server. */
+export type McpLoginLauncher = {
+  /** Names the login session: a new login for the same key replaces a pending one. */
+  mcpKey: string;
+  /** Shown as the terminal fallback; empty when there is none. */
+  manualCommand: string;
+  /** Hint when the process ends because the server is not approved yet. */
+  notApprovedHint?: string;
+  /** Runs before the login process; a failure ends the login with its hint. */
+  prepare?: () => Promise<{ ok: boolean; output: string; hint: string }>;
+  spawn: () => ChildProcess;
+  /** Turns raw process output into plain text (a pty adds escape sequences). */
+  cleanOutput?: (raw: string) => string;
+  /** Called once the process has ended. */
+  onExit?: (code: number | null) => void;
+};
+
 export async function runMcpLoginSpawn(
   config: BridgeConfig,
   mcpKey: string,
@@ -223,33 +240,64 @@ export async function runMcpLoginSpawn(
     configDir ??
     (config.configDirs[0] || path.join(process.env.HOME ?? "", ".cursor"));
   const manualEnable = `${config.agentBin} --workspace ${config.workspace} mcp enable ${mcpKey}`;
-  const manualCommand = `${manualEnable} && ${config.agentBin} --workspace ${config.workspace} mcp login ${mcpKey}`;
+  return runMcpLogin(
+    {
+      mcpKey,
+      manualCommand: `${manualEnable} && ${config.agentBin} --workspace ${config.workspace} mcp login ${mcpKey}`,
+      notApprovedHint: `MCP server is not approved yet. Run: ${manualEnable}`,
+      prepare: async () => {
+        const enable = await runMcpEnable(config, mcpKey, dir);
+        return {
+          ...enable,
+          hint: `Could not approve MCP server "${mcpKey}" for login. Run: ${manualEnable}`,
+        };
+      },
+      spawn: () =>
+        spawn(
+          config.agentBin,
+          ["--workspace", config.workspace, "mcp", "login", mcpKey],
+          {
+            env: { ...process.env, CURSOR_CONFIG_DIR: dir },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        ),
+    },
+    options,
+  );
+}
+
+/** Start `mcp login`, wait for the authorize URL, and track the login until the process ends. */
+export async function runMcpLogin(
+  launcher: McpLoginLauncher,
+  options?: McpLoginOptions,
+): Promise<McpLoginResult> {
+  const { mcpKey, manualCommand } = launcher;
   const waitMs = defaultUrlWaitMs();
   const timeoutMs = mcpOAuthTimeoutMs();
   const publicOrigin = options?.publicOrigin;
 
-  const enable = await runMcpEnable(config, mcpKey, dir);
-  if (!enable.ok) {
-    return buildResult(
-      {
-        ok: false,
-        hint: `Could not approve MCP server "${mcpKey}" for login. Run: ${manualEnable}`,
-      },
-      enable.output,
-      mcpKey,
-      manualCommand,
-      publicOrigin,
-    );
+  if (launcher.prepare) {
+    const prepared = await launcher.prepare();
+    if (!prepared.ok) {
+      return buildResult(
+        { ok: false, hint: prepared.hint },
+        prepared.output,
+        mcpKey,
+        manualCommand,
+        publicOrigin,
+      );
+    }
   }
 
   return new Promise((resolve) => {
-    let out = "";
+    let raw = "";
+    const text = () => (launcher.cleanOutput ? launcher.cleanOutput(raw) : raw);
     let settled = false;
     let loginSessionId: string | undefined;
     let child: ChildProcess;
 
     const armLoginSession = () => {
-      if (loginSessionId || !extractMcpLoginUrl(out)) return;
+      if (loginSessionId || !extractMcpLoginUrl(text())) return;
       const opened = openMcpLoginSession(mcpKey, timeoutMs);
       loginSessionId = opened.id;
       watchMcpLoginProcess(loginSessionId, child);
@@ -267,7 +315,7 @@ export async function runMcpLoginSpawn(
       resolve(
         buildResult(
           partial,
-          out,
+          text(),
           mcpKey,
           manualCommand,
           publicOrigin,
@@ -277,21 +325,23 @@ export async function runMcpLoginSpawn(
     };
 
     cancelPendingMcpLogin(mcpKey);
-    child = spawn(
-      config.agentBin,
-      ["--workspace", config.workspace, "mcp", "login", mcpKey],
-      {
-        env: { ...process.env, CURSOR_CONFIG_DIR: dir },
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+    try {
+      child = launcher.spawn();
+    } catch (err) {
+      finish({
+        ok: false,
+        hint: `Failed to start MCP login: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
 
     const onData = (chunk: Buffer | string) => {
-      out += chunk.toString();
-      if (extractMcpLoginUrl(out)) {
+      raw += chunk.toString();
+      const url = extractMcpLoginUrl(text());
+      if (url) {
         finish({
           ok: true,
-          hint: oauthHint(publicOrigin, extractMcpLoginUrl(out)),
+          hint: oauthHint(publicOrigin, url),
         });
       }
     };
@@ -302,14 +352,16 @@ export async function runMcpLoginSpawn(
     child.on("error", (err) => {
       finish({
         ok: false,
-        hint: `Failed to start MCP login: ${err.message}. Try in a terminal: ${manualCommand}`,
+        hint: `Failed to start MCP login: ${err.message}.${manualCommand ? ` Try in a terminal: ${manualCommand}` : ""}`,
       });
     });
 
     child.on("exit", (code) => {
+      launcher.onExit?.(code);
       armLoginSession();
-      if (loginSessionId) applyMcpLoginExit(loginSessionId, code, out);
+      if (loginSessionId) applyMcpLoginExit(loginSessionId, code, text());
       if (settled) return;
+      const out = text();
       if (code === 0 && extractMcpLoginUrl(out)) {
         finish({ ok: true, hint: "OAuth login completed." });
         return;
@@ -320,17 +372,17 @@ export async function runMcpLoginSpawn(
         hint:
           extractMcpLoginUrl(out) != null
             ? oauthHint(publicOrigin, extractMcpLoginUrl(out))
-            : notApproved
-              ? `MCP server is not approved yet. Run: ${manualEnable}`
-              : `MCP login did not print a URL yet. Try again or run in a terminal: ${manualCommand}`,
+            : notApproved && launcher.notApprovedHint
+              ? launcher.notApprovedHint
+              : `MCP login did not print a URL yet.${manualCommand ? ` Try again or run in a terminal: ${manualCommand}` : " Try again."}`,
       });
     });
 
     setTimeout(() => {
       if (settled) return;
       finish({
-        ok: extractMcpLoginUrl(out) != null,
-        hint: loginUrlHint(out, manualCommand, publicOrigin),
+        ok: extractMcpLoginUrl(text()) != null,
+        hint: loginUrlHint(text(), manualCommand, publicOrigin),
       });
     }, waitMs);
   });
@@ -357,5 +409,7 @@ function loginUrlHint(
   if (url) {
     return oauthHint(publicOrigin, url);
   }
-  return `Waiting for OAuth URL timed out. Run in Workbench terminal: ${manualCommand}`;
+  return manualCommand
+    ? `Waiting for OAuth URL timed out. Run in Workbench terminal: ${manualCommand}`
+    : "Waiting for OAuth URL timed out. Try again.";
 }

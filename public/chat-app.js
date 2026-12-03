@@ -3536,6 +3536,20 @@
   const PAGE_LOAD_DEFAULT_TITLE = 'Loading chat…';
   const ACCOUNT_SWITCH_LOAD_TITLE = 'Switching account…';
 
+  let notifiedAccountDir;
+
+  /** Tell the Tools view which account is selected: it shows that account's MCP status. */
+  function notifyAccountChange() {
+    const acc = selectedAccountRow() || accountRows()[0] || null;
+    const dir = acc?.configDir || '';
+    window.chatActiveAccount = acc
+      ? { configDir: dir, provider: acc.provider || 'cursor', label: acc.email || acc.displayName || acc.name || '' }
+      : null;
+    if (dir === notifiedAccountDir) return;
+    notifiedAccountDir = dir;
+    window.dispatchEvent(new CustomEvent('chat-account-change', { detail: window.chatActiveAccount }));
+  }
+
   function updateAccountVisible() {
     const vis = $('chat-account-visible');
     const wrap = $('chat-account-wrap');
@@ -3547,6 +3561,7 @@
       wrap.classList.add('no-account');
       wrap.classList.remove('single-account', 'multi-account');
       if (sel) sel.classList.add('hidden');
+      notifyAccountChange();
       return;
     }
     const acc = selectedAccountRow() || rows[0];
@@ -3561,6 +3576,7 @@
       wrap.classList.remove('single-account');
       if (sel) sel.classList.remove('hidden');
     }
+    notifyAccountChange();
   }
 
   function accountRows() {

@@ -1,5 +1,6 @@
 import type * as http from "node:http";
 
+import { resolveAllowedAccountConfigDir } from "./account-config-dir.js";
 import type { BridgeConfig } from "./config.js";
 import { json, readBodyLimited } from "./http.js";
 import { checkMutationOrigin } from "./plugins/plugin-api.js";
@@ -43,6 +44,14 @@ async function readJson(req: http.IncomingMessage): Promise<Record<string, unkno
   throw new ApiError(400, "invalid json");
 }
 
+/** The account whose agent the MCP statuses describe; unset means the Cursor CLI. */
+function accountDirOf(config: BridgeConfig, raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const dir = resolveAllowedAccountConfigDir(config, raw);
+  if (!dir) throw new ApiError(400, "unknown configDir");
+  return dir;
+}
+
 function skillName(pathname: string): string {
   try {
     return decodeURIComponent(pathname.slice(SKILL_PREFIX.length));
@@ -56,17 +65,22 @@ export async function handleToolsApi(
   res: http.ServerResponse,
   config: BridgeConfig,
 ): Promise<void> {
-  const pathname = (req.url ?? "").split("?")[0] ?? "";
+  const [pathname = "", query = ""] = (req.url ?? "").split("?");
   try {
     if (req.method !== "GET") checkMutationOrigin(req);
 
     if (req.method === "GET" && pathname === "/api/tools") {
-      return json(res, 200, getToolsSnapshot(config));
+      const dir = accountDirOf(config, new URLSearchParams(query).get("configDir"));
+      return json(res, 200, getToolsSnapshot(config, dir));
     }
 
     if (req.method === "POST" && pathname === "/api/tools/check") {
-      void refreshMcpStatus(config);
-      return json(res, 202, getToolsSnapshot(config));
+      // Older callers post no body: they mean the Cursor CLI.
+      const hasBody = String(req.headers["content-type"] ?? "").includes("application/json");
+      const body = hasBody ? await readJson(req) : {};
+      const dir = accountDirOf(config, body.configDir);
+      void refreshMcpStatus(config, dir);
+      return json(res, 202, getToolsSnapshot(config, dir));
     }
 
     if (req.method === "POST" && pathname === "/api/tools/mcp/enabled") {
@@ -74,8 +88,9 @@ export async function handleToolsApi(
       if (typeof body.name !== "string" || typeof body.enabled !== "boolean") {
         throw new ApiError(400, "name (string) and enabled (boolean) required");
       }
+      const dir = accountDirOf(config, body.configDir);
       await setMcpEnabled(config, body.name, body.enabled);
-      return json(res, 200, getToolsSnapshot(config));
+      return json(res, 200, getToolsSnapshot(config, dir));
     }
 
     if (pathname.startsWith(SKILL_PREFIX)) {

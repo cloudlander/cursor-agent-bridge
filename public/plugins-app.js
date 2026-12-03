@@ -909,13 +909,77 @@ function clearOAuthLoginStart(message) {
   if (message) alert(message);
 }
 
+/**
+ * Ask which agent an MCP sign-in is for. Resolves to `{}` for Cursor (also
+ * when there is no Claude Code account, without asking), `{ account }` for a
+ * Claude Code account, or null when cancelled.
+ */
+async function pickOAuthTarget() {
+  let claude = [];
+  try {
+    const data = await api("/api/cursor-account");
+    claude = (data.accounts || []).filter(
+      (a) => a.provider === "claude" && a.configDir && !a.disabled,
+    );
+  } catch {
+    /* sign in with Cursor */
+  }
+  if (!claude.length) return {};
+  const dialog = $("oauth-target-dialog");
+  const form = $("oauth-target-form");
+  const options = $("oauth-target-options");
+  const choices = [
+    { value: "", text: "Cursor" },
+    ...claude.map((a) => ({
+      value: a.configDir,
+      text: `Claude Code — ${a.email || a.displayName || a.name || a.configDir}`,
+    })),
+  ];
+  options.replaceChildren(
+    ...choices.map((c, i) => {
+      const label = document.createElement("label");
+      label.style.cssText = "display:flex; align-items:center; gap:8px; cursor:pointer;";
+      const input = document.createElement("input");
+      input.type = "radio";
+      input.name = "oauth-target";
+      input.value = c.value;
+      input.checked = i === 0;
+      label.append(input, document.createTextNode(c.text));
+      return label;
+    }),
+  );
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      form.onsubmit = null;
+      dialog.oncancel = null;
+      dialog.onclose = null;
+      if (dialog.open) dialog.close();
+      resolve(value);
+    };
+    form.onsubmit = (event) => {
+      event.preventDefault();
+      const picked = options.querySelector("input:checked")?.value || "";
+      finish(picked ? { account: picked } : {});
+    };
+    $("oauth-target-cancel").onclick = () => finish(null);
+    dialog.oncancel = () => finish(null);
+    dialog.onclose = () => finish(null);
+    dialog.showModal();
+  });
+}
+
 async function catalogMcpLogin(marketplaceId, name) {
+  const target = await pickOAuthTarget();
+  if (!target) return;
   try {
     oauthWatchPluginId = null;
     beginMcpLoginDialog();
     const r = await api("/api/plugins/mcp-login", {
       method: "POST",
-      body: JSON.stringify({ marketplaceId, name }),
+      body: JSON.stringify({ marketplaceId, name, ...target }),
     });
     showMcpLoginResult(r);
   } catch (e) {
@@ -928,12 +992,14 @@ async function mcpLogin(id, server) {
     alert("No MCP server in this plugin");
     return;
   }
+  const target = await pickOAuthTarget();
+  if (!target) return;
   try {
     oauthWatchPluginId = id;
     beginMcpLoginDialog();
     const r = await api(
       `/api/plugins/installed/${encodeURIComponent(id)}/mcp-login`,
-      { method: "POST", body: JSON.stringify({ server }) },
+      { method: "POST", body: JSON.stringify({ server, ...target }) },
     );
     showMcpLoginResult(r);
   } catch (e) {

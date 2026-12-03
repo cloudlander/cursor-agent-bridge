@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "../config.js";
 import { runMcpLoginSpawn, type McpLoginResult } from "./mcp-login.js";
+import { startClaudeMcpLogin } from "./mcp-login-claude.js";
 import { analyzePlugin } from "./manifest.js";
 import { ensureRemoteMcpClients } from "./bridge-mcp-url.js";
 import {
@@ -671,6 +672,7 @@ export async function startMcpLogin(
   serverName: string,
   configDir?: string,
   publicOrigin?: string,
+  claudeAccountDir?: string,
 ): Promise<McpLoginResult> {
   const reg = readRegistry(config);
   const plugin = reg.plugins.find((p) => p.id === pluginIdStr);
@@ -691,9 +693,11 @@ export async function startMcpLogin(
       });
     }
   }
-  return runMcpLoginSpawn(config, mcpKey(plugin.name, serverName), configDir, {
-    publicOrigin,
-  });
+  const key = mcpKey(plugin.name, serverName);
+  if (claudeAccountDir) {
+    return startClaudeMcpLogin(config, claudeAccountDir, key, { publicOrigin });
+  }
+  return runMcpLoginSpawn(config, key, configDir, { publicOrigin });
 }
 
 /** OAuth login for a plugin still only in Cursor CLI cache (no proxy Import required). */
@@ -704,6 +708,7 @@ export async function startCatalogMcpLogin(
   serverName?: string,
   configDir?: string,
   publicOrigin?: string,
+  claudeAccountDir?: string,
 ): Promise<McpLoginResult> {
   assertSafeName("marketplace id", marketplaceId);
   assertSafeName("plugin name", name);
@@ -717,9 +722,11 @@ export async function startCatalogMcpLogin(
       ? serverName
       : servers[0];
   if (!server) throw new ApiError(400, "no MCP server selected");
-  return runMcpLoginSpawn(config, mcpKey(name, server), configDir, {
-    publicOrigin,
-  });
+  const key = mcpKey(name, server);
+  if (claudeAccountDir) {
+    return startClaudeMcpLogin(config, claudeAccountDir, key, { publicOrigin });
+  }
+  return runMcpLoginSpawn(config, key, configDir, { publicOrigin });
 }
 
 /** Import CLI-cached plugins so the Plugins UI works without manual Sync or any bridge API key. */
