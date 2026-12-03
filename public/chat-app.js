@@ -3464,7 +3464,7 @@
 
     const busy = isBusy(thread);
     const actions = el('div', { class: 'chat-msg-actions' });
-    if (isUser && !editing && !busy) {
+    if (isUser && !editing && !busy && !isReadOnlySession(thread.id)) {
       actions.appendChild(actionBtn('Edit', 'Edit and resend', () => {
         state.editingIdx = i;
         renderMessages();
@@ -3479,7 +3479,7 @@
       }));
     }
     const isLast = i === thread.messages.length - 1;
-    if (!isUser && isLast && !m.streaming && !busy) {
+    if (!isUser && isLast && !m.streaming && !busy && !isReadOnlySession(thread.id)) {
       if (!m.candidate && !hasPendingPick(thread)) {
         actions.appendChild(actionBtn('Regenerate', 'Regenerate response', regenerateReply));
       }
@@ -5000,6 +5000,10 @@
     const original = thread?.messages[idx];
     const preserved = original?.attachments;
     if (!thread || (!clean && !preserved?.length) || isBusy(thread)) return;
+    if (isReadOnlySession(thread.id)) {
+      toast('This session is read-only');
+      return;
+    }
     if (!activeAccountConfigDir()) {
       toast('No Cursor account — sign in from the dashboard');
       return;
@@ -5024,6 +5028,10 @@
   function regenerateReply() {
     const thread = activeThread();
     if (!thread || isBusy(thread)) return;
+    if (isReadOnlySession(thread.id)) {
+      toast('This session is read-only');
+      return;
+    }
     if (!activeAccountConfigDir()) {
       toast('No Cursor account — sign in from the dashboard');
       return;
@@ -5040,6 +5048,10 @@
   function compareReply() {
     const thread = activeThread();
     if (!thread || isBusy(thread)) return;
+    if (isReadOnlySession(thread.id)) {
+      toast('This session is read-only');
+      return;
+    }
     if (!activeAccountConfigDir()) {
       toast('No Cursor account — sign in from the dashboard');
       return;
@@ -5093,7 +5105,7 @@
 
   function editLastUserMessage() {
     const thread = activeThread();
-    if (!thread || isBusy(thread)) return;
+    if (!thread || isBusy(thread) || isReadOnlySession(thread.id)) return;
     for (let i = thread.messages.length - 1; i >= 0; i--) {
       if (thread.messages[i].role === 'user') {
         state.editingIdx = i;
