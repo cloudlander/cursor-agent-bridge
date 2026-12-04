@@ -13,6 +13,17 @@ export const DEFAULT_WORKSPACE_ID = "default";
 const WORKSPACE_ID_RE = /^ws_[0-9a-f]{16}$/;
 const NAME_MAX = 64;
 
+export type ReviewerMode = "ask" | "plan";
+export type ReviewWorkspaceAccess = "none" | "read" | "write";
+
+/** Review settings stored on a workspace; every field is independent and optional. */
+export type ReviewerSettings = {
+  account?: string;
+  model?: string;
+  mode?: ReviewerMode;
+  workspaceAccess?: ReviewWorkspaceAccess;
+};
+
 export type WorkspaceRecord = {
   id: string;
   name: string;
@@ -21,6 +32,7 @@ export type WorkspaceRecord = {
   createdAt: number;
   /** Hidden from the sidebar list but still searchable; the default workspace is never archived. */
   archived?: boolean;
+  reviewer?: ReviewerSettings;
 };
 
 type RegistryFile = {
@@ -421,6 +433,25 @@ export async function setWorkspaceArchived(
   });
 }
 
+/** `update` gets the stored settings and returns the new ones (`undefined` clears them); it may throw to reject. */
+export async function updateWorkspaceReviewer(
+  config: BridgeConfig,
+  id: string,
+  update: (current: ReviewerSettings | undefined, record: WorkspaceRecord) => ReviewerSettings | undefined,
+): Promise<WorkspaceRecord> {
+  if (!isWorkspaceId(id)) throw new Error("Workspace not found");
+  return registryMutex.run(() => {
+    const records = readRegistrySync(config);
+    const record = records.find((row) => row.id === id);
+    if (!record) throw new Error("Workspace not found");
+    const next = update(record.reviewer, record);
+    if (next && Object.keys(next).length > 0) record.reviewer = next;
+    else delete record.reviewer;
+    writeRegistrySync(workspacesRegistryPath(config), records);
+    return record;
+  });
+}
+
 export async function deleteWorkspace(
   config: BridgeConfig,
   id: string,
@@ -454,7 +485,7 @@ export const AGENTS_MD_NAME = "AGENTS.md";
 export const AGENTS_MD_MAX_BYTES = 1024 * 1024;
 
 /** Directory the agent runs in for web chat; the Cursor CLI reads `AGENTS.md` from here. */
-async function workspaceAgentDir(config: BridgeConfig, id: string): Promise<{ dir: string; isDefault: boolean }> {
+export async function workspaceAgentDir(config: BridgeConfig, id: string): Promise<{ dir: string; isDefault: boolean }> {
   const record = await getWorkspace(config, id);
   if (!record) throw new Error("Workspace not found");
   if (record.isDefault || !record.dirName) {
