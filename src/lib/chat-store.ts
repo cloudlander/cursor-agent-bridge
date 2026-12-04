@@ -10,6 +10,7 @@ import {
   type ContextWindowUsage,
 } from "./acp-context-usage.js";
 import { configDirsForAccountUsage } from "./cursor-account-snapshot.js";
+import type { ReviewRun } from "./review-runner.js";
 import {
   DEFAULT_WORKSPACE_ID,
   apiSessionsPath,
@@ -45,6 +46,8 @@ export type ChatMessage = {
   candidate?: boolean;
   /** The option of a compare group the conversation continues with; unpicked options stay stored but are not sent as history. */
   picked?: boolean;
+  /** Reviews of this assistant reply; each keeps the reviewer snapshot it ran with. */
+  reviews?: ReviewRun[];
   error?: boolean;
   /** Human-readable failure reason when `error` is set (content may still hold a partial reply). */
   errorDetail?: string;
@@ -895,6 +898,31 @@ async function mutateWorkspaceThread(
   });
 }
 
+/**
+ * Attach a finished review to the assistant reply it judged (matched by `ts` and text, else by text alone).
+ * Returns false when the thread or the reply is gone, e.g. deleted while the review ran.
+ */
+export async function appendWebThreadReview(
+  config: BridgeConfig,
+  threadId: string,
+  workspaceId: string | undefined,
+  target: { ts?: number; content: string },
+  run: ReviewRun,
+): Promise<boolean> {
+  let stored = false;
+  await mutateWorkspaceThread(config, threadId, workspaceId, (thread) => {
+    const text = target.content.trim();
+    const replies = thread.messages.filter((m) => m.role === "assistant" && m.content.trim() === text);
+    const msg =
+      replies.find((m) => target.ts !== undefined && m.ts === target.ts) ?? replies[replies.length - 1];
+    if (!msg) return;
+    msg.reviews = [...(msg.reviews ?? []), run];
+    thread.updatedAt = Date.now();
+    stored = true;
+  });
+  return stored;
+}
+
 function lastAssistantMessage(thread: WebChatThread): ChatMessage | undefined {
   for (let i = thread.messages.length - 1; i >= 0; i--) {
     if (thread.messages[i].role === "assistant") return thread.messages[i];
@@ -1251,6 +1279,7 @@ export async function syncWebThreadFromChatRequest(
         ...(typeof prev?.durationMs === "number" ? { durationMs: prev.durationMs } : {}),
         ...(typeof prev?.thinkMs === "number" ? { thinkMs: prev.thinkMs } : {}),
         ...(prev?.runInfo ? { runInfo: prev.runInfo } : {}),
+        ...(prev?.reviews?.length ? { reviews: prev.reviews } : {}),
         ...(m.candidate ? { candidate: true, ...(m.picked ? { picked: true } : {}) } : {}),
         ...(attachments?.length ? { attachments } : {}),
       };

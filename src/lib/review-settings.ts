@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type * as http from "node:http";
@@ -9,6 +10,7 @@ import {
   getWorkspace,
   listWorkspaces,
   updateWorkspaceReviewer,
+  readWorkspaceAgentsMd,
   workspaceAgentDir,
   type ReviewerMode,
   type ReviewerSettings,
@@ -17,6 +19,21 @@ import {
 
 export const REVIEW_PROMPT_NAME = ".review-prompt.md";
 export const REVIEW_PROMPT_MAX_BYTES = 256 * 1024;
+
+const GENERATED_MARKER_RE = /^\s*<!--\s*generated-from:\s*sha256:([0-9a-f]+)\s*-->/;
+
+export function hashAgentsMd(content: string): string {
+  return crypto.createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
+}
+
+export function generatedFromMarker(hash: string): string {
+  return `<!-- generated-from: sha256:${hash} -->`;
+}
+
+/** The AGENTS.md hash a stored prompt was generated from, if it carries the marker. */
+export function parseGeneratedFrom(prompt: string): string | undefined {
+  return GENERATED_MARKER_RE.exec(prompt)?.[1];
+}
 
 const FIELD_MAX = 256;
 const MODES: readonly ReviewerMode[] = ["ask", "plan"];
@@ -208,11 +225,13 @@ export async function writeReviewPrompt(
   const bytes = Buffer.byteLength(content, "utf8");
   if (bytes > REVIEW_PROMPT_MAX_BYTES) throw new Error("Review prompt is too large (limit 256 KB)");
   const file = await reviewPromptPath(config, id);
+  keepPromptBackup(file, content);
   if (!content.trim()) {
     fs.rmSync(file, { force: true });
     return { path: file, bytes: 0, exists: false };
   }
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   try {
     fs.writeFileSync(tmp, content, "utf8");
     fs.renameSync(tmp, file);
@@ -220,6 +239,49 @@ export async function writeReviewPrompt(
     fs.rmSync(tmp, { force: true });
   }
   return { path: file, bytes, exists: true };
+}
+
+/** Keeps the previous prompt as `.review-prompt.md.bak` (latest only) so an overwrite can be undone. */
+function keepPromptBackup(file: string, next: string): void {
+  let previous: string;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > REVIEW_PROMPT_MAX_BYTES) return;
+    previous = fs.readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  if (!previous.trim() || previous === next) return;
+  const backup = `${file}.bak`;
+  fs.rmSync(backup, { force: true });
+  fs.writeFileSync(backup, previous, "utf8");
+}
+
+function readPromptBackup(file: string): string | undefined {
+  try {
+    const backup = `${file}.bak`;
+    const stat = fs.lstatSync(backup);
+    if (!stat.isFile() || stat.size > REVIEW_PROMPT_MAX_BYTES) return undefined;
+    return fs.readFileSync(backup, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** `stale` is true when the stored prompt was generated from an AGENTS.md that has since changed. */
+export async function reviewPromptProvenance(
+  config: BridgeConfig,
+  id: string,
+  content: string,
+): Promise<{ generatedFrom?: string; stale?: boolean }> {
+  const marker = parseGeneratedFrom(content);
+  if (!marker) return {};
+  try {
+    const agents = await readWorkspaceAgentsMd(config, id);
+    return { generatedFrom: `sha256:${marker}`, stale: !agents.exists || hashAgentsMd(agents.content) !== marker };
+  } catch {
+    return { generatedFrom: `sha256:${marker}` };
+  }
 }
 
 export async function getReviewSettings(config: BridgeConfig, id: string): Promise<ResolvedReviewSettings> {
@@ -284,7 +346,13 @@ export async function handleReviewApi(
     if (req.method === "GET") {
       if (kind === "settings") return json(res, 200, await getReviewSettings(config, id));
       const own = await readReviewPrompt(config, id);
-      return json(res, 200, { ...own, resolved: (await getReviewSettings(config, id)).prompt });
+      const backup = readPromptBackup(own.path);
+      return json(res, 200, {
+        ...own,
+        ...(await reviewPromptProvenance(config, id, own.content)),
+        ...(backup !== undefined ? { backup } : {}),
+        resolved: (await getReviewSettings(config, id)).prompt,
+      });
     }
 
     let body: Record<string, unknown>;

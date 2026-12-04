@@ -12,6 +12,7 @@ import {
   type CursorAccountDashboardSnapshot,
 } from "./cursor-account-snapshot.js";
 import { chatApiMatches, handleChatApi } from "./chat-api.js";
+import { handleReviewRunApi, reviewRunApiMatches } from "./review-api.js";
 import { handleReviewApi, reviewApiMatches } from "./review-settings.js";
 import { handleWorkspaceApi, workspaceApiMatches } from "./workspaces.js";
 import { handleWorkspaceTemplatesApi, workspaceTemplatesApiMatches } from "./workspace-templates.js";
@@ -397,6 +398,7 @@ export function adminDashboardMatches(
   if (req.method === "PATCH" && pathname === "/api/config") return true;
   if (req.method === "POST" && pathname === "/api/log/clear") return true;
   if (req.method === "POST" && pathname === "/api/agent/chat") return true;
+  if (reviewRunApiMatches(req)) return true;
   if (req.method === "GET" && pathname === "/api/agent-auth") return true;
   if (req.method === "GET" && pathname === "/api/agent-login/status") return true;
   if (req.method === "POST" && pathname === "/api/agent-login") return true;
@@ -456,6 +458,10 @@ export function handleAdminDashboard(
   }
   if (reviewApiMatches(req)) {
     void handleReviewApi(req, res, config);
+    return;
+  }
+  if (reviewRunApiMatches(req)) {
+    void handleReviewRunApi(req, res, config);
     return;
   }
   if (workspaceApiMatches(req)) {

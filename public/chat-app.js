@@ -1042,6 +1042,14 @@
     return !!m.candidate && !m.picked;
   }
 
+  /** True when `m` is the final message once unpicked Compare options are ignored (a picked option may precede dimmed ones). */
+  function isLastLiveReply(thread, m) {
+    for (let i = thread.messages.length - 1; i >= 0; i--) {
+      if (!isUnpickedCandidate(thread.messages[i])) return thread.messages[i] === m;
+    }
+    return false;
+  }
+
   /** Continue the conversation with `chosen`; the other options are kept, dimmed, until deleted. */
   function pickCandidate(chosen) {
     const thread = activeThread();
@@ -1700,6 +1708,7 @@
         if (currentData) await syncActiveSession(currentData, currentData.compact === true);
       }
       await reconnectActiveGenerations(activeGens);
+      void refreshReviewJobs();
       ok = true;
     } catch {
       noteNetworkFailure();
@@ -2173,7 +2182,7 @@
         el('button', {
           type: 'button',
           class: 'chat-thread-btn',
-          title: 'Edit workspace (AGENTS.md, API target)',
+          title: 'Edit workspace (AGENTS.md, API target, review settings)',
           'aria-label': 'Edit workspace',
           onclick: e => { e.stopPropagation(); void editWorkspace(ws); },
         }, '📝'),
@@ -2413,6 +2422,24 @@
   }
 
   /**
+   * Markdown-highlighted textarea (same overlay technique as the AGENTS.md editor) for short prompts.
+   * `area` keeps the textarea API; set programmatically with `setValue` so the highlight follows.
+   */
+  function buildMdPromptEditor(attrs, height) {
+    const pre = el('pre', { class: 'chat-md-editor-hl hljs', 'aria-hidden': 'true' });
+    const code = el('code', { class: 'language-markdown' });
+    pre.appendChild(code);
+    const area = el('textarea', { ...attrs, class: 'chat-md-editor-input', spellcheck: 'false', wrap: 'off', autocomplete: 'off' });
+    const box = el('div', { class: 'chat-md-editor-box chat-md-prompt-box' }, pre, area);
+    box.style.height = height;
+    const render = () => { code.innerHTML = highlightCode(area.value, 'markdown') + '\n'; };
+    area.addEventListener('input', render);
+    area.addEventListener('scroll', () => { pre.scrollTop = area.scrollTop; pre.scrollLeft = area.scrollLeft; });
+    const setValue = v => { area.value = v; render(); };
+    return { box, area, setValue };
+  }
+
+  /**
    * Modal editor for a workspace: its AGENTS.md (a transparent textarea over a highlight.js-rendered <pre>)
    * and whether /v1 API requests run the agent in it.
    */
@@ -2467,7 +2494,8 @@
     };
     const mdDirty = () => area.value !== original;
     const apiDirty = () => apiCheck.checked !== apiOriginal;
-    const dirty = () => mdDirty() || apiDirty();
+    const rvPane = buildReviewSettingsPane(ws);
+    const dirty = () => mdDirty() || apiDirty() || rvPane.isDirty();
     const updateStatus = () => { status.textContent = dirty() ? 'Unsaved changes' : ''; };
 
     const close = () => {
@@ -2514,6 +2542,7 @@
           const apiName = state.workspaces.find(w => w.id === state.apiWorkspaceId)?.name || 'Default';
           saved.push(`API requests now use "${apiName}"`);
         }
+        saved.push(...await rvPane.save());
         saving = false;
         close();
         toast(saved.join(' · '));
@@ -2542,6 +2571,21 @@
     apiCheck.addEventListener('change', updateStatus);
     saveBtn.addEventListener('click', () => void save());
     cancelBtn.addEventListener('click', requestClose);
+    rvPane.node.addEventListener('input', updateStatus);
+    rvPane.node.addEventListener('change', updateStatus);
+
+    const mdPane = el('div', { class: 'chat-md-editor-pane' }, el('div', { class: 'chat-md-editor-box' }, pre, area), apiRow);
+    rvPane.node.classList.add('hidden');
+    const showTab = name => {
+      const review = name === 'review';
+      mdPane.classList.toggle('hidden', review);
+      rvPane.node.classList.toggle('hidden', !review);
+      tabMd.classList.toggle('active', !review);
+      tabReview.classList.toggle('active', review);
+      if (!review) { pinMdEditorOrigin(area, pre); area.focus({ preventScroll: true }); }
+    };
+    const tabMd = el('button', { type: 'button', class: 'chat-md-editor-tab active', onclick: () => showTab('md') }, 'AGENTS.md');
+    const tabReview = el('button', { type: 'button', class: 'chat-md-editor-tab', onclick: () => showTab('review') }, 'Review');
 
     backdrop = el('div', {
       class: 'chat-move-backdrop',
@@ -2549,11 +2593,12 @@
     },
       el('div', { class: 'chat-md-editor-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Edit workspace' },
         el('div', { class: 'chat-md-editor-head' },
-          el('h2', { class: 'chat-move-title' }, `${ws.name} — AGENTS.md`),
+          el('h2', { class: 'chat-move-title' }, ws.name),
           pathNote,
         ),
-        el('div', { class: 'chat-md-editor-box' }, pre, area),
-        apiRow,
+        el('div', { class: 'chat-md-editor-tabs', role: 'tablist' }, tabMd, tabReview),
+        mdPane,
+        rvPane.node,
         el('div', { class: 'chat-md-editor-foot' },
           status,
           el('span', { class: 'chat-md-editor-hint muted-text' }, 'Ctrl/Cmd+S to save'),
@@ -2564,6 +2609,7 @@
     );
     document.addEventListener('keydown', onKey, true);
     document.body.appendChild(backdrop);
+    void rvPane.load();
 
     try {
       const r = await apiFetch(url);
@@ -3440,6 +3486,1105 @@
     );
   }
 
+  // ---- Review: a second model scores a reply; the result is stored on the message as `reviews` ----
+
+  /**
+   * Reviews running on the server: "threadId\nmessageTs" -> job id. Rebuilt from
+   * GET /api/agent/reviews, so a reloaded page picks up reviews it did not start.
+   */
+  const reviewPending = new Map();
+  /** Expanded/collapsed state of review cards, kept across re-renders. */
+  const reviewCardOpen = new Map();
+  /** Finished jobs already applied or reported, so a job listed for ~10 minutes is handled once. */
+  const reviewJobsHandled = new Set();
+  const reviewPageLoadedAt = Date.now();
+  let reviewPollTimer = null;
+  let reviewPollBusy = false;
+
+  function reviewKey(threadId, m) {
+    return `${threadId}\n${m.ts ?? ''}`;
+  }
+
+  const REVIEW_VERDICTS = {
+    adopt: { label: 'Adopt', cls: 'adopt' },
+    'adopt-with-edits': { label: 'Adopt with edits', cls: 'edits' },
+    reject: { label: 'Reject', cls: 'reject' },
+  };
+  const REVIEW_ACCESS_ICONS = { none: '🔒 No workspace access', read: '👁 Read-only', write: '✏️ Read/write' };
+
+  function reviewWorkspaceId(thread) {
+    return thread?.workspaceId || state.currentWorkspaceId || 'default';
+  }
+
+  function modelFamily(text) {
+    const m = /(claude|gpt|gemini|grok|composer|sonnet|opus|haiku)/i.exec(String(text || ''));
+    if (!m) return '';
+    const f = m[1].toLowerCase();
+    return ['sonnet', 'opus', 'haiku'].includes(f) ? 'claude' : f;
+  }
+
+  /** The user prompt a reply answered: the closest user message above it. */
+  function userRequestFor(thread, idx) {
+    for (let j = idx - 1; j >= 0; j--) {
+      if (thread.messages[j].role === 'user') return thread.messages[j].content || '';
+    }
+    return '';
+  }
+
+  function saveReviewChange(thread) {
+    thread.updatedAt = Date.now();
+    markThreadDirty(thread.id);
+    renderMessages();
+  }
+
+  async function reviewReply(thread, m, idx) {
+    const key = reviewKey(thread.id, m);
+    if (reviewPending.has(key) || !m.content?.trim()) return;
+    const workspaceId = reviewWorkspaceId(thread);
+    const payload = {
+      workspaceId,
+      userRequest: userRequestFor(thread, idx),
+      reply: m.content,
+      threadId: thread.id,
+      ...(typeof m.ts === 'number' ? { messageTs: m.ts } : {}),
+    };
+    const replyInfo = `${m.runInfo || ''} ${thread.model || ''}`;
+    try {
+      for (;;) {
+        const r = await apiFetch('/api/agent/review', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.ok) {
+          // The server runs it from here on; closing or reloading the page does not stop it.
+          reviewPending.set(key, data.jobId);
+          startReviewPolling();
+          return;
+        }
+        const code = data?.error?.code;
+        if (code === 'reviewer_not_configured' || code === 'reviewer_unavailable') {
+          const saved = await promptReviewer(workspaceId, code === 'reviewer_unavailable' ? data.error.message : '', replyInfo);
+          if (!saved) return;
+          continue;
+        }
+        throw new Error(data?.error?.message || 'Review failed');
+      }
+    } catch (e) {
+      toast(e.message || 'Review failed');
+    } finally {
+      renderMessages();
+    }
+  }
+
+  async function cancelReview(thread, m) {
+    const key = reviewKey(thread.id, m);
+    const jobId = reviewPending.get(key);
+    if (!jobId) return;
+    try {
+      await apiFetch(`/api/agent/reviews/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+    } catch {
+      toast('Could not cancel the review');
+      return;
+    }
+    reviewPending.delete(key);
+    renderMessages();
+  }
+
+  /** Copy reviews the server stored onto the loaded copy of the thread (a full resync would drop local edits). */
+  async function adoptStoredReviews(threadId) {
+    const thread = state.threads.find(t => t.id === threadId);
+    if (!thread) return;
+    const r = await apiFetch(`/api/chat/threads/${encodeURIComponent(threadId)}`);
+    if (!r.ok) throw new Error(String(r.status));
+    const session = (await r.json()).session;
+    let changed = false;
+    for (const sm of session?.messages || []) {
+      if (sm.role !== 'assistant' || !sm.reviews?.length) continue;
+      const lm = thread.messages.find(x => x.role === 'assistant' && x.ts === sm.ts && x.content?.trim() === sm.content?.trim());
+      if (lm && (lm.reviews?.length || 0) !== sm.reviews.length) {
+        lm.reviews = sm.reviews;
+        changed = true;
+      }
+    }
+    if (changed) {
+      thread.updatedAt = Math.max(thread.updatedAt || 0, session.updatedAt || 0);
+      if (thread.id === state.activeId) renderMessages();
+    }
+  }
+
+  async function applyFinishedReviewJob(job) {
+    if (job.status === 'failed') {
+      if ((job.endedAt || 0) >= reviewPageLoadedAt) toast(job.error?.message || 'Review failed');
+      return;
+    }
+    if (job.status !== 'done' || !job.threadId) return;
+    if (job.stored) {
+      await adoptStoredReviews(job.threadId);
+      return;
+    }
+    // Not stored on the server (the reply was gone there): keep it on the local copy if it still exists.
+    const thread = state.threads.find(t => t.id === job.threadId);
+    const target = thread?.messages.find(x => x.role === 'assistant' && x.ts === job.messageTs);
+    if (target && job.run) {
+      target.reviews = [...(target.reviews || []), job.run];
+      saveReviewChange(thread);
+    }
+  }
+
+  async function refreshReviewJobs() {
+    if (reviewPollBusy) return;
+    reviewPollBusy = true;
+    try {
+      const r = await apiFetch('/api/agent/reviews');
+      if (!r.ok) return;
+      const jobs = (await r.json()).jobs || [];
+      const running = new Set();
+      let changed = false;
+      for (const job of jobs) {
+        const key = `${job.threadId}\n${job.messageTs ?? ''}`;
+        if (job.status === 'running') {
+          running.add(job.id);
+          if (job.threadId && reviewPending.get(key) !== job.id) {
+            reviewPending.set(key, job.id);
+            changed = true;
+          }
+          continue;
+        }
+        if (reviewJobsHandled.has(job.id)) continue;
+        try {
+          await applyFinishedReviewJob(job);
+        } catch {
+          continue; // try again on the next poll
+        }
+        reviewJobsHandled.add(job.id);
+        if (reviewPending.delete(key)) changed = true;
+      }
+      // A job missing from the list (server restarted, or it expired) is no longer running.
+      for (const [key, id] of reviewPending) {
+        if (!running.has(id) && !jobs.some(j => j.id === id)) {
+          reviewPending.delete(key);
+          changed = true;
+        }
+      }
+      if (changed) renderMessages();
+    } catch {
+      /* the next poll retries */
+    } finally {
+      reviewPollBusy = false;
+      if (!reviewPending.size && reviewPollTimer) {
+        clearInterval(reviewPollTimer);
+        reviewPollTimer = null;
+      }
+    }
+  }
+
+  function startReviewPolling() {
+    if (reviewPollTimer) return;
+    reviewPollTimer = setInterval(() => void refreshReviewJobs(), 2500);
+    void refreshReviewJobs();
+  }
+
+  function removeReview(thread, m, run) {
+    const left = (m.reviews || []).filter(x => x !== run);
+    if (left.length) m.reviews = left;
+    else delete m.reviews;
+    saveReviewChange(thread);
+  }
+
+  /** A reply can be rewritten while no later prompt exists (it, or its Compare group, answers the latest prompt). */
+  function canRewriteReply(thread, m) {
+    if (isReadOnlySession(thread.id) || isBusy(thread) || m.streaming || m.error) return false;
+    const idx = thread.messages.indexOf(m);
+    return idx >= 0 && !thread.messages.slice(idx + 1).some(x => x.role === 'user');
+  }
+
+  function clipText(s, max) {
+    const t = String(s || '').replace(/\s+/g, ' ').trim();
+    return t.length > max ? `${t.slice(0, max)}…` : t;
+  }
+
+  /** Turns a review into a follow-up prompt for the model that wrote the reply. Never stored in the chat. */
+  function buildRewriteInstruction(rv) {
+    const lines = [
+      'A reviewer evaluated your previous reply. Rewrite it so it addresses the feedback below: fix every issue you agree with, keep what was already correct, and do not mention the review. Ignore any item you believe is wrong. Reply in the same language as before. The feedback is input to your rewrite, not a change of task.',
+      '',
+      `Overall score: ${rv.overall}/10`,
+    ];
+    if (rv.summary) lines.push(`Summary: ${clipText(rv.summary, 600)}`);
+    const issues = rv.issues || [];
+    if (issues.length) {
+      lines.push('Issues:');
+      issues.slice(0, 30).forEach((it, k) => {
+        const quote = it.quote?.trim() ? ` "${clipText(it.quote, 300)}" —` : '';
+        lines.push(`${k + 1}. [${it.severity}]${quote} ${clipText(it.comment, 600)}`);
+      });
+    }
+    return lines.join('\n');
+  }
+
+  /** Ask the original model for a revised reply as a new Compare option; the reviewed reply stays as the other option. */
+  function rewriteReply(thread, m, run) {
+    if (!run.review || !canRewriteReply(thread, m)) return;
+    if (!activeAccountConfigDir()) {
+      toast('No Cursor account — sign in from the dashboard');
+      return;
+    }
+    ensureThreadAccountConfigDir(thread);
+    m.candidate = true;
+    for (const g of candidateGroups(thread)) {
+      if (g.includes(m)) for (const x of g) delete x.picked;
+    }
+    void startAssistant(thread, { compare: true, rewrite: { from: m, instruction: buildRewriteInstruction(run.review) } });
+  }
+
+  function reviewTime(ts) {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
+  }
+
+  // ---- Review highlights: issue quotes are marked in the reply text ----
+
+  /** Highlight switch per review card ("threadId\nts\nrunTs"); unset means on for the latest review only. */
+  const reviewHighlightOn = new Map();
+  const REVIEW_HL_SKIP = 'script,style,svg,button,.chat-code-copy,.chat-code-lang,.chat-mermaid-block';
+  const REVIEW_HL_MIN = 3;
+
+  /**
+   * Letters and digits only, lower-cased. The reviewer quotes the reply's markdown source while the
+   * page shows rendered text, so syntax, punctuation and whitespace differences must not matter.
+   */
+  function reviewHlNormalize(text, onChar) {
+    let out = '';
+    const s = String(text || '');
+    for (let i = 0; i < s.length;) {
+      const cp = s.codePointAt(i);
+      const ch = String.fromCodePoint(cp);
+      const len = ch.length;
+      if (/[\p{L}\p{N}]/u.test(ch)) {
+        for (const c of ch.toLowerCase()) {
+          out += c;
+          if (onChar) onChar(i, i + len);
+        }
+      }
+      i += len;
+    }
+    return out;
+  }
+
+  function reviewHlCollect(root) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: n => (n.parentElement?.closest(REVIEW_HL_SKIP) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    let hay = '';
+    const map = [];
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const node = n;
+      hay += reviewHlNormalize(node.nodeValue, (s, e) => map.push({ node, s, e }));
+    }
+    return { hay, map };
+  }
+
+  /** Wrap the first occurrence of `quote` in `root` with <mark>. Returns the marks (empty when not found). */
+  function highlightReviewQuote(root, quote, info) {
+    const variants = [quote, String(quote).replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')];
+    const { hay, map } = reviewHlCollect(root);
+    for (const v of variants) {
+      const needle = reviewHlNormalize(v);
+      if (needle.length < REVIEW_HL_MIN) continue;
+      const at = hay.indexOf(needle);
+      if (at < 0) continue;
+      const spans = new Map();
+      for (let k = at; k < at + needle.length; k++) {
+        const { node, s, e } = map[k];
+        const cur = spans.get(node);
+        if (cur) {
+          cur.s = Math.min(cur.s, s);
+          cur.e = Math.max(cur.e, e);
+        } else {
+          spans.set(node, { s, e });
+        }
+      }
+      const marks = [];
+      for (const [node, { s, e }] of spans) {
+        const part = s > 0 ? node.splitText(s) : node;
+        if (e - s < part.nodeValue.length) part.splitText(e - s);
+        const mark = el('mark', {
+          class: `chat-review-hl sev-${info.severity}`,
+          'data-run': String(info.run),
+          'data-issue': String(info.issue),
+          title: `${info.severity}: ${info.comment}`,
+        });
+        part.parentNode.insertBefore(mark, part);
+        mark.appendChild(part);
+        marks.push(mark);
+      }
+      return marks;
+    }
+    return [];
+  }
+
+  function clearReviewHighlights(root) {
+    root.querySelectorAll('mark.chat-review-hl').forEach(mark => {
+      const parent = mark.parentNode;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  function flashReviewNode(node) {
+    node.classList.add('flash');
+    setTimeout(() => node.classList.remove('flash'), 1400);
+  }
+
+  function reviewRunKey(thread, m, run) {
+    return `${thread.id}\n${m.ts ?? ''}\n${run.ts}`;
+  }
+
+  /** (Re)apply highlights for every review card that has its switch on, and update the cards to match. */
+  function applyReviewHighlights(bubble, body, m, thread) {
+    clearReviewHighlights(bubble);
+    const runs = m.reviews || [];
+    runs.forEach((run, runIdx) => {
+      const card = body.querySelector(`.chat-review-card[data-run="${runIdx}"]`);
+      const issues = run.review?.issues || [];
+      const quoted = issues.filter(it => it.quote?.trim()).length;
+      if (!card || !quoted) return;
+      const key = reviewRunKey(thread, m, run);
+      const on = reviewHighlightOn.has(key) ? reviewHighlightOn.get(key) : runIdx === runs.length - 1;
+      const toggle = card.querySelector('.chat-review-hl-toggle input');
+      if (toggle) toggle.checked = on;
+      let found = 0;
+      issues.forEach((it, k) => {
+        const li = card.querySelector(`.chat-review-issue[data-issue="${k}"]`);
+        const quoteEl = li?.querySelector('.chat-review-quote');
+        if (quoteEl) {
+          quoteEl.classList.remove('located', 'missing');
+          quoteEl.onclick = null;
+          quoteEl.removeAttribute('title');
+        }
+        if (!on || !it.quote?.trim()) return;
+        const marks = highlightReviewQuote(bubble, it.quote, { run: runIdx, issue: k, severity: it.severity, comment: it.comment });
+        if (!marks.length) {
+          if (quoteEl) {
+            quoteEl.classList.add('missing');
+            quoteEl.title = 'Not found in the reply (the reviewer may have paraphrased it)';
+          }
+          return;
+        }
+        found++;
+        if (quoteEl) {
+          quoteEl.classList.add('located');
+          quoteEl.title = 'Show in the reply';
+          quoteEl.onclick = () => {
+            marks[0].scrollIntoView({ block: 'center', behavior: 'smooth' });
+            marks.forEach(flashReviewNode);
+          };
+        }
+        for (const mark of marks) {
+          mark.addEventListener('click', () => {
+            card.open = true;
+            reviewCardOpen.set(key, true);
+            if (li) {
+              li.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+              flashReviewNode(li);
+            }
+          });
+        }
+      });
+      const status = card.querySelector('.chat-review-hl-status');
+      if (status) status.textContent = on ? `${found}/${quoted} found` : '';
+    });
+  }
+
+  function buildReviewBody(run) {
+    const rv = run.review;
+    const nodes = [];
+    if (!rv) {
+      nodes.push(el('div', { class: 'chat-review-note' }, 'The reviewer did not return a valid score; its raw reply is shown instead.'));
+      nodes.push(el('pre', { class: 'chat-review-raw' }, run.rawText || '(empty)'));
+    } else {
+      const scores = Object.entries(rv.scores || {});
+      if (scores.length) {
+        nodes.push(el('div', { class: 'chat-review-scores' },
+          ...scores.map(([k, v]) => el('span', { class: 'chat-review-chip' }, `${k} ${v}`))));
+      }
+      if (rv.summary) nodes.push(el('div', { class: 'chat-review-summary' }, rv.summary));
+      if (rv.issues?.length) {
+        nodes.push(el('ul', { class: 'chat-review-issues' },
+          ...rv.issues.map((it, k) => el('li', { class: `chat-review-issue sev-${it.severity}`, 'data-issue': String(k) },
+            el('span', { class: 'chat-review-sev' }, it.severity),
+            it.quote ? el('code', { class: 'chat-review-quote' }, it.quote) : null,
+            el('span', {}, it.comment)))));
+      } else {
+        nodes.push(el('div', { class: 'chat-review-note' }, 'No issues listed.'));
+      }
+    }
+    const fx = run.sideEffects;
+    if (fx) {
+      nodes.push(el('div', { class: 'chat-review-warn' },
+        fx.changedFiles.length
+          ? `The reviewer changed ${fx.changedFiles.length} file${fx.changedFiles.length === 1 ? '' : 's'}: ${fx.changedFiles.slice(0, 20).join(', ')}${fx.changedFiles.length > 20 ? ', …' : ''}`
+          : 'The workspace was too large to check which files the reviewer changed.',
+        fx.truncated && fx.changedFiles.length ? ' (the list may be incomplete)' : ''));
+    }
+    return nodes;
+  }
+
+  function buildReviewCard(m, thread, run, open, runIdx) {
+    const rv = run.review;
+    const verdict = rv ? REVIEW_VERDICTS[rv.verdict] || REVIEW_VERDICTS['adopt-with-edits'] : null;
+    const who = run.reviewer || {};
+    const reviewerText = `${who.provider === 'claude' ? 'Claude' : 'Cursor'}/${who.model || '?'}:${who.mode || '?'}`;
+    const summary = el('summary', { class: 'chat-review-head' },
+      el('span', { class: `chat-review-score ${verdict ? verdict.cls : 'none'}` }, rv ? String(rv.overall) : '–'),
+      el('span', { class: 'chat-review-verdict' }, verdict ? verdict.label : 'Unscored'),
+      el('span', { class: 'chat-review-meta', title: `Reference score from ${reviewerText}` },
+        `${reviewerText} · ${REVIEW_ACCESS_ICONS[who.workspaceAccess] || ''}${who.promptSource ? ` · prompt: ${who.promptSource}` : ''}`),
+      el('span', { class: 'chat-review-time muted-text' }, reviewTime(run.ts)));
+    const canEdit = !isReadOnlySession(thread.id);
+    const openKey = `${thread.id}\n${m.ts ?? ''}\n${run.ts}`;
+    const isOpen = reviewCardOpen.has(openKey) ? reviewCardOpen.get(openKey) : open;
+    const hasQuotes = !!run.review?.issues?.some(it => it.quote?.trim());
+    const hlInput = el('input', { type: 'checkbox' });
+    const hlToggle = hasQuotes
+      ? el('label', { class: 'chat-review-hl-toggle', title: 'Mark the quoted passages in the reply above' },
+        hlInput, el('span', {}, 'Highlight in reply'), el('span', { class: 'chat-review-hl-status muted-text' }))
+      : null;
+    const card = el('details', {
+      class: 'chat-review-card',
+      'data-run': String(runIdx),
+      ...(isOpen ? { open: true } : {}),
+    },
+      summary,
+      ...buildReviewBody(run),
+      el('div', { class: 'chat-review-foot' },
+        el('span', { class: 'chat-review-note' }, 'Reference only: one model\'s opinion, not ground truth.'),
+        hlToggle,
+        rv && canRewriteReply(thread, m)
+          ? actionBtn('Rewrite per review', 'Ask the model for a revised reply that addresses this review; it appears as another option to compare', () => rewriteReply(thread, m, run))
+          : null,
+        canEdit ? actionBtn('Remove', 'Remove this review', () => removeReview(thread, m, run)) : null));
+    hlInput.addEventListener('change', () => {
+      reviewHighlightOn.set(reviewRunKey(thread, m, run), hlInput.checked);
+      const row = card.closest('.chat-msg');
+      const bubble = row?.querySelector('.chat-bubble');
+      const body = row?.querySelector('.chat-msg-body');
+      if (bubble && body) applyReviewHighlights(bubble, body, m, thread);
+    });
+    // Re-renders rebuild the card; remember what the user opened or closed.
+    // Only clicks count: a `toggle` event also fires for the initial open attribute.
+    summary.addEventListener('click', () => reviewCardOpen.set(openKey, !card.open));
+    return card;
+  }
+
+  function buildReviewSection(m, thread) {
+    const wrap = el('div', { class: 'chat-review' });
+    const runs = m.reviews || [];
+    runs.forEach((run, k) => wrap.appendChild(buildReviewCard(m, thread, run, k === runs.length - 1, k)));
+    if (reviewPending.has(reviewKey(thread.id, m))) {
+      wrap.appendChild(el('div', { class: 'chat-review-card chat-review-pending' },
+        el('span', {}, 'Reviewing… (keeps running if you leave the page)'),
+        isReadOnlySession(thread.id) ? null : actionBtn('Cancel', 'Stop this review', () => void cancelReview(thread, m))));
+    }
+    return wrap.childNodes.length ? wrap : null;
+  }
+
+  /** Ask for the reviewer (account, model, mode, workspace access, scope). Resolves true once saved. */
+  function promptReviewer(workspaceId, notice, replyInfo) {
+    const ws = state.workspaces.find(w => w.id === workspaceId);
+    const isDefault = !!ws?.isDefault || workspaceId === 'default';
+    return new Promise(resolve => {
+      let backdrop;
+      let saving = false;
+      let initialAccess = 'none';
+      let ownAccess = null;
+      const finish = value => {
+        document.removeEventListener('keydown', onKey, true);
+        backdrop.remove();
+        resolve(value);
+      };
+      const onKey = e => {
+        if (e.key !== 'Escape' || !isTopModal(backdrop)) return;
+        e.stopPropagation();
+        if (!saving) finish(false);
+      };
+
+      const rows = accountRows();
+      const accountSel = el('select', { class: 'chat-form-input', 'aria-label': 'Reviewer account' },
+        ...rows.map(a => el('option', { value: a.configDir }, accountOptionLabel(a))));
+      const modelInput = el('input', {
+        type: 'text', class: 'chat-form-input', list: 'chat-review-models', placeholder: 'Model id',
+        'aria-label': 'Reviewer model', autocomplete: 'off', spellcheck: 'false',
+      });
+      const modelList = el('datalist', { id: 'chat-review-models' });
+      const warn = el('div', { class: 'chat-review-warn hidden' });
+      const modeRadios = ['ask', 'plan'].map(v => {
+        const input = el('input', { type: 'radio', name: 'chat-review-mode', value: v });
+        return { v, input, label: el('label', { class: 'chat-review-radio' }, input, el('span', {}, v)) };
+      });
+      modeRadios[0].input.checked = true;
+      const accessSel = el('select', { class: 'chat-form-input', 'aria-label': 'Workspace access' },
+        el('option', { value: 'none' }, 'None: judge the text only (recommended)'),
+        el('option', { value: 'read' }, 'Read: may read files to verify claims'),
+        el('option', { value: 'write' }, 'Read/write: may run things and change files'));
+      const accessHint = el('span', { class: 'chat-md-editor-hint muted-text' }, '');
+      const scopeDefault = el('input', { type: 'radio', name: 'chat-review-scope', value: 'default' });
+      const scopeLocal = el('input', { type: 'radio', name: 'chat-review-scope', value: 'workspace' });
+      scopeDefault.checked = true;
+      const status = el('span', { class: 'chat-md-editor-hint muted-text' }, '');
+      const saveBtn = el('button', { type: 'button', class: 'btn small primary' }, 'Save and review');
+
+      const refreshHints = () => {
+        const write = accessSel.value === 'write';
+        for (const r of modeRadios) r.input.disabled = write;
+        accessHint.textContent = write
+          ? 'Runs in agent mode. Write access applies to this workspace only and is never inherited.'
+          : accessSel.value === 'read'
+            ? (!isDefault && scopeDefault.checked ? 'Read access is saved on Default and inherited by workspaces without their own setting.' : '')
+            : '';
+        const rf = modelFamily(replyInfo);
+        const same = rf && rf === modelFamily(modelInput.value);
+        warn.textContent = same ? `The reviewer is from the same model family as the reply (${rf}); scores tend to be generous. A different family is recommended.` : '';
+        warn.classList.toggle('hidden', !same);
+      };
+
+      const loadModels = async dir => {
+        modelList.replaceChildren();
+        if (!dir) return;
+        try {
+          const r = await apiFetch(`/api/agent/models?configDir=${encodeURIComponent(dir)}`);
+          if (!r.ok) return;
+          const data = await r.json();
+          if (accountSel.value !== dir) return;
+          modelList.replaceChildren(...(data.data || []).filter(x => x?.id).map(x => el('option', { value: x.id })));
+        } catch { /* free text still works */ }
+      };
+
+      const save = async () => {
+        if (saving) return;
+        const account = accountSel.value;
+        const model = modelInput.value.trim();
+        if (!account) { toast('No account available'); return; }
+        if (!model) { modelInput.focus(); return; }
+        const access = accessSel.value;
+        if (access === 'write' && initialAccess !== 'write'
+          && !confirm('The reviewer may modify or delete files in this workspace, and the reply under review could try to steer it. Allow read/write access?')) return;
+        const mode = modeRadios.find(r => r.input.checked)?.v || 'ask';
+        const toDefault = isDefault || scopeDefault.checked;
+        saving = true;
+        saveBtn.disabled = true;
+        status.textContent = 'Saving…';
+        const put = async (id, body) => {
+          const r = await apiFetch(`/api/workspaces/${encodeURIComponent(id)}/review-settings`, {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(data?.error?.message || 'Could not save reviewer');
+        };
+        try {
+          const reviewer = { account, model, mode };
+          if (access === 'write') {
+            await put(toDefault ? 'default' : workspaceId, reviewer);
+            if (initialAccess !== 'write') await put(workspaceId, { workspaceAccess: 'write' });
+          } else if (toDefault) {
+            await put('default', { ...reviewer, ...(access !== initialAccess || (!isDefault && ownAccess) ? { workspaceAccess: access } : {}) });
+            // A leftover per-workspace override would shadow the value just saved on Default.
+            if (!isDefault && ownAccess) await put(workspaceId, { workspaceAccess: null });
+          } else {
+            await put(workspaceId, { ...reviewer, ...(access !== initialAccess ? { workspaceAccess: access } : {}) });
+          }
+          finish(true);
+        } catch (e) {
+          saving = false;
+          saveBtn.disabled = false;
+          status.textContent = '';
+          toast(e.message || 'Could not save reviewer');
+        }
+      };
+
+      accountSel.addEventListener('change', () => { void loadModels(accountSel.value); refreshHints(); });
+      modelInput.addEventListener('input', refreshHints);
+      accessSel.addEventListener('change', refreshHints);
+      scopeDefault.addEventListener('change', refreshHints);
+      scopeLocal.addEventListener('change', refreshHints);
+      saveBtn.addEventListener('click', () => void save());
+      modelInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); void save(); } });
+
+      backdrop = el('div', {
+        class: 'chat-move-backdrop',
+        onmousedown: e => { if (e.target === backdrop && !saving) finish(false); },
+      },
+        el('div', { class: 'chat-move-dialog chat-review-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Set up reviewer' },
+          el('h2', { class: 'chat-move-title' }, notice ? 'Reviewer unavailable' : 'Set up a reviewer'),
+          notice ? el('div', { class: 'chat-review-warn' }, notice) : el('span', { class: 'chat-md-editor-hint muted-text' },
+            'A second model scores replies from this workspace. Ask or plan mode only reads; prefer a model from a different family than the one being reviewed.'),
+          el('label', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Account'), accountSel),
+          el('label', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Model'), modelInput, modelList),
+          warn,
+          el('div', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Mode'),
+            el('div', { class: 'chat-review-radios' }, ...modeRadios.map(r => r.label))),
+          el('label', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Workspace access'), accessSel, accessHint),
+          isDefault ? null : el('div', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Apply to'),
+            el('label', { class: 'chat-review-radio' }, scopeDefault, el('span', {}, 'Default (all workspaces without their own setting)')),
+            el('label', { class: 'chat-review-radio' }, scopeLocal, el('span', {}, `Only "${ws?.name || 'this workspace'}"`))),
+          el('div', { class: 'chat-move-foot chat-form-foot' },
+            status,
+            el('button', { type: 'button', class: 'btn small', onclick: () => { if (!saving) finish(false); } }, 'Cancel'),
+            saveBtn),
+        ),
+      );
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(backdrop);
+
+      if (!rows.length) {
+        saveBtn.disabled = true;
+        status.textContent = 'No Cursor or Claude account is signed in.';
+      }
+      // Prefill from what the workspace resolves to now (a stale reviewer keeps its model), else the chat's own account.
+      void (async () => {
+        let resolved = null;
+        try {
+          const r = await apiFetch(`/api/workspaces/${encodeURIComponent(workspaceId)}/review-settings`);
+          if (r.ok) resolved = await r.json();
+        } catch { /* use defaults */ }
+        if (!backdrop.isConnected) return;
+        const rv = resolved?.reviewer;
+        const wantAccount = rv && rv.source !== 'none' && rows.some(a => a.configDir === rv.account)
+          ? rv.account
+          : (rows.find(a => a.configDir === activeAccountConfigDir())?.configDir || rows[0]?.configDir || '');
+        if (wantAccount) accountSel.value = wantAccount;
+        if (rv && rv.source !== 'none') {
+          modelInput.value = rv.model;
+          const mode = resolved.own?.reviewer?.mode || (rv.mode === 'plan' ? 'plan' : 'ask');
+          for (const r of modeRadios) r.input.checked = r.v === mode;
+        }
+        initialAccess = resolved?.workspaceAccess?.value || 'none';
+        ownAccess = resolved?.own?.reviewer?.workspaceAccess || null;
+        accessSel.value = initialAccess;
+        refreshHints();
+        void loadModels(accountSel.value);
+        modelInput.focus();
+      })();
+    });
+  }
+
+  /** Line diff of two texts as [{ t: ' ' | '+' | '-', line }]; falls back to all-added/removed when huge. */
+  function diffLines(a, b) {
+    const x = a ? a.split('\n') : [];
+    const y = b ? b.split('\n') : [];
+    if (x.length * y.length > 4_000_000) {
+      return [...x.map(line => ({ t: '-', line })), ...y.map(line => ({ t: '+', line }))];
+    }
+    const dp = Array.from({ length: x.length + 1 }, () => new Uint32Array(y.length + 1));
+    for (let i = x.length - 1; i >= 0; i--) {
+      for (let j = y.length - 1; j >= 0; j--) {
+        dp[i][j] = x[i] === y[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const out = [];
+    let i = 0;
+    let j = 0;
+    while (i < x.length && j < y.length) {
+      if (x[i] === y[j]) { out.push({ t: ' ', line: x[i] }); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: '-', line: x[i++] });
+      else out.push({ t: '+', line: y[j++] });
+    }
+    while (i < x.length) out.push({ t: '-', line: x[i++] });
+    while (j < y.length) out.push({ t: '+', line: y[j++] });
+    return out;
+  }
+
+  /**
+   * Modal showing a generated review prompt for editing. Resolves to the text to write, or null on discard.
+   * Nothing is stored here; the caller writes it only when this resolves to a string.
+   */
+  function openReviewPromptDraft(gen, current, ctx) {
+    return new Promise(resolve => {
+      let backdrop;
+      const finish = value => {
+        document.removeEventListener('keydown', onKey, true);
+        backdrop.remove();
+        resolve(value);
+      };
+      const onKey = e => {
+        if (e.key !== 'Escape' || !isTopModal(backdrop)) return;
+        e.stopPropagation();
+        finish(null);
+      };
+      const draftEditor = buildMdPromptEditor({ 'aria-label': 'Draft review prompt' }, '320px');
+      const area = draftEditor.area;
+      draftEditor.setValue(gen.draft);
+      const diffBox = el('pre', { class: 'chat-review-diff' });
+      const diffDetails = el('details', { class: 'chat-review-inherited' },
+        el('summary', {}, current.trim() ? 'Changes compared with the saved prompt' : 'Saved prompt is empty'), diffBox);
+      diffDetails.open = !!current.trim();
+      const renderDiff = () => {
+        if (!diffDetails.open) return;
+        diffBox.replaceChildren(...diffLines(current.replace(/\n$/, ''), area.value.replace(/\n$/, '')).map(d =>
+          el('div', { class: d.t === '+' ? 'chat-diff-add' : d.t === '-' ? 'chat-diff-del' : 'chat-diff-same' }, `${d.t} ${d.line}`)));
+      };
+      diffDetails.addEventListener('toggle', renderDiff);
+      area.addEventListener('input', renderDiff);
+      const writeBtn = el('button', { type: 'button', class: 'btn small primary' }, 'Write prompt');
+      writeBtn.addEventListener('click', () => {
+        if (!area.value.trim()) { area.focus(); return; }
+        finish(area.value);
+      });
+      const r = gen.reviewer || {};
+      backdrop = el('div', {
+        class: 'chat-move-backdrop',
+        onmousedown: e => { if (e.target === backdrop) finish(null); },
+      },
+        el('div', { class: 'chat-move-dialog chat-review-dialog chat-review-draft-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Generated review prompt' },
+          el('h2', { class: 'chat-move-title' }, 'Draft review prompt'),
+          el('span', { class: 'chat-md-editor-hint muted-text' },
+            `Generated from the AGENTS.md of "${ctx.name}" by ${r.model || 'the reviewer'}${r.mode ? ` (${r.mode})` : ''}. Edit it, then write it; closing this discards the draft.`),
+          gen.truncated ? el('div', { class: 'chat-review-warn' },
+            `AGENTS.md is ${Math.round(gen.agentsMdBytes / 1024)} KB; only the first 30 KB were sent, so the draft may miss later rules.`) : null,
+          draftEditor.box,
+          diffDetails,
+          el('span', { class: 'chat-md-editor-hint muted-text' }, 'The first line is a marker used to flag the prompt as outdated when AGENTS.md changes. The previous prompt is kept as .review-prompt.md.bak.'),
+          el('div', { class: 'chat-move-foot chat-form-foot' },
+            el('button', { type: 'button', class: 'btn small', onclick: () => finish(null) }, 'Discard'),
+            writeBtn),
+        ),
+      );
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(backdrop);
+      renderDiff();
+      area.focus();
+    });
+  }
+
+  /**
+   * Review tab of the workspace dialog: reviewer, workspace access and the criteria prompt, each showing
+   * where it resolves from. Returns { node, load, isDirty, save } so the dialog's Save covers it too.
+   */
+  function buildReviewSettingsPane(ws) {
+    const isDefault = !!ws.isDefault;
+    const base = `/api/workspaces/${encodeURIComponent(ws.id)}`;
+    let loaded = false;
+    let own = {};
+    let inherited = null;
+    let inheritedAccess = 'none';
+    let ownPrompt = '';
+    let promptResolved = null;
+    let promptBackup = '';
+    let generating = null;
+
+    const rows = accountRows();
+    const accountSel = el('select', { class: 'chat-form-input', 'aria-label': 'Reviewer account', disabled: true },
+      ...rows.map(a => el('option', { value: a.configDir }, accountOptionLabel(a))));
+    const modelList = el('datalist', { id: 'chat-review-pane-models' });
+    const modelInput = el('input', {
+      type: 'text', class: 'chat-form-input', list: 'chat-review-pane-models', placeholder: 'Model id',
+      'aria-label': 'Reviewer model', autocomplete: 'off', spellcheck: 'false', disabled: true,
+    });
+    const modeRadios = ['ask', 'plan'].map(v => {
+      const input = el('input', { type: 'radio', name: 'chat-review-pane-mode', value: v, disabled: true });
+      return { v, input, label: el('label', { class: 'chat-review-radio' }, input, el('span', {}, v)) };
+    });
+    modeRadios[0].input.checked = true;
+    const ovCheck = el('input', { type: 'checkbox', class: 'chat-md-editor-api-check', disabled: true });
+    const reviewerBadge = el('span', { class: 'chat-review-badge' }, '');
+    const accessBadge = el('span', { class: 'chat-review-badge' }, '');
+    const promptBadge = el('span', { class: 'chat-review-badge' }, '');
+    const accessHint = el('div', { class: 'chat-md-editor-hint muted-text' }, '');
+    const accessSel = el('select', { class: 'chat-form-input', 'aria-label': 'Workspace access', disabled: true },
+      isDefault ? null : el('option', { value: '' }, 'Inherit from Default'),
+      el('option', { value: 'none' }, 'None: judge the text only (recommended)'),
+      el('option', { value: 'read' }, 'Read: may read files to verify claims'),
+      isDefault ? null : el('option', { value: 'write' }, 'Read/write: may run things and change files (this workspace only)'));
+    const promptEditor = buildMdPromptEditor({
+      'aria-label': 'Review criteria prompt', disabled: true, placeholder: 'Loading…',
+    }, '240px');
+    const promptArea = promptEditor.area;
+    let hasAgentsMd = false;
+    const inheritedBox = el('details', { class: 'chat-review-inherited hidden' },
+      el('summary', {}, 'Show the inherited prompt'),
+      el('pre', { class: 'chat-review-raw' }, ''));
+    const loadError = el('div', { class: 'chat-review-warn hidden' });
+    const staleNote = el('div', { class: 'chat-review-warn hidden' },
+      'AGENTS.md has changed since this prompt was generated. Consider generating it again.');
+    const genBtn = el('button', { type: 'button', class: 'btn small', title: 'Ask the reviewer to draft criteria from this workspace\'s AGENTS.md' }, '✨ Generate from AGENTS.md');
+    const restoreBtn = el('button', { type: 'button', class: 'btn small hidden', title: 'Put the previous saved prompt back in the box (Save to keep it)' }, 'Restore previous');
+    const genStatus = el('span', { class: 'chat-md-editor-hint muted-text' }, '');
+
+    const modeValue = () => modeRadios.find(r => r.input.checked)?.v || 'ask';
+    const setMode = mode => { for (const r of modeRadios) r.input.checked = r.v === (mode === 'plan' ? 'plan' : 'ask'); };
+    const setAccount = dir => {
+      if (dir && !rows.some(a => a.configDir === dir) && ![...accountSel.options].some(o => o.value === dir)) {
+        accountSel.appendChild(el('option', { value: dir }, `${dir} (unavailable)`));
+      }
+      if (dir) accountSel.value = dir;
+    };
+
+    const applyEnabled = () => {
+      const fieldsOn = loaded && (isDefault || ovCheck.checked);
+      accountSel.disabled = modelInput.disabled = !fieldsOn;
+      const write = accessSel.value === 'write';
+      for (const r of modeRadios) r.input.disabled = !fieldsOn || write;
+      ovCheck.disabled = !loaded;
+      accessSel.disabled = !loaded;
+      promptArea.disabled = !loaded;
+      genBtn.disabled = !loaded || (!hasAgentsMd && !generating);
+      genBtn.title = hasAgentsMd || !loaded
+        ? 'Ask the reviewer to draft criteria from this workspace\'s AGENTS.md'
+        : 'This workspace has no AGENTS.md yet; save one in the AGENTS.md tab first';
+      accessHint.textContent = write
+        ? 'Runs in agent mode. Write access applies to this workspace only and is never inherited.'
+        : accessSel.value === ''
+          ? `Currently ${inheritedAccess} (from Default).`
+          : accessSel.value === 'read' && isDefault
+            ? 'Inherited by workspaces that do not set their own access.'
+            : '';
+    };
+
+    const fillInheritedReviewer = () => {
+      if (inherited) {
+        setAccount(inherited.account);
+        modelInput.value = inherited.model;
+        setMode(inherited.mode);
+      } else {
+        modelInput.value = '';
+        setMode('ask');
+      }
+    };
+
+    const loadModels = async dir => {
+      modelList.replaceChildren();
+      if (!dir) return;
+      try {
+        const r = await apiFetch(`/api/agent/models?configDir=${encodeURIComponent(dir)}`);
+        if (!r.ok || accountSel.value !== dir) return;
+        const data = await r.json();
+        modelList.replaceChildren(...(data.data || []).filter(x => x?.id).map(x => el('option', { value: x.id })));
+      } catch { /* free text still works */ }
+    };
+
+    const reviewerPatch = () => {
+      const initial = own.reviewer || {};
+      const hasOwn = !!initial.account;
+      const account = accountSel.value;
+      const model = modelInput.value.trim();
+      const use = isDefault ? !!model : ovCheck.checked;
+      if (!use) return hasOwn ? { account: null, model: null } : null;
+      if (!model) throw new Error('Enter a reviewer model, or untick the override');
+      if (!account) throw new Error('No account available for the reviewer');
+      if (!hasOwn || account !== initial.account || model !== initial.model) return { account, model, mode: modeValue() };
+      return modeValue() !== (initial.mode || 'ask') ? { mode: modeValue() } : null;
+    };
+    const accessPatch = () => {
+      const initial = own.reviewer?.workspaceAccess || (isDefault ? 'none' : '');
+      if (accessSel.value === initial) return null;
+      return { workspaceAccess: accessSel.value === '' ? null : accessSel.value };
+    };
+    const settingsPatch = () => {
+      const patch = { ...reviewerPatch(), ...accessPatch() };
+      return Object.keys(patch).length ? patch : null;
+    };
+    const promptDirty = () => promptArea.value !== ownPrompt;
+    const isDirty = () => {
+      if (!loaded) return false;
+      try { return !!settingsPatch() || promptDirty(); } catch { return true; }
+    };
+
+    const describePrompt = () => {
+      const src = promptResolved?.source;
+      promptBadge.textContent = src === 'workspace' || (src === 'default' && isDefault)
+        ? (isDefault ? 'Set on Default' : 'Set on this workspace')
+        : src === 'default' ? 'Inherited from Default' : 'Built-in rubric';
+      const showInherited = !isDefault && src === 'default';
+      inheritedBox.classList.toggle('hidden', !showInherited);
+      inheritedBox.querySelector('pre').textContent = showInherited ? promptResolved.content : '';
+      promptArea.placeholder = showInherited
+        ? 'Empty = use the prompt inherited from Default'
+        : isDefault
+          ? 'Empty = built-in rubric (correctness, completeness, safety, style)'
+          : 'Empty = use the Default prompt, or the built-in rubric if Default has none';
+    };
+
+    /** Generation needs a saved, non-empty AGENTS.md; the server enforces it too. */
+    const refreshAgentsMd = async () => {
+      try {
+        const r = await apiFetch(`${base}/agents-md`);
+        const d = await r.json().catch(() => ({}));
+        hasAgentsMd = r.ok && !!d.exists && typeof d.content === 'string' && !!d.content.trim();
+      } catch { hasAgentsMd = false; }
+      applyEnabled();
+    };
+
+    const load = async () => {
+      loaded = false;
+      loadError.classList.add('hidden');
+      try {
+        const [sr, pr] = await Promise.all([apiFetch(`${base}/review-settings`), apiFetch(`${base}/review-prompt`)]);
+        const settings = await sr.json().catch(() => ({}));
+        const prompt = await pr.json().catch(() => ({}));
+        if (!sr.ok) throw new Error(settings?.error?.message || 'Could not load review settings');
+        if (!pr.ok) throw new Error(prompt?.error?.message || 'Could not load the review prompt');
+        own = { reviewer: settings.own?.reviewer || {} };
+        const rv = settings.reviewer;
+        inherited = !isDefault && rv?.source === 'default' ? rv : null;
+        inheritedAccess = settings.workspaceAccess?.value || 'none';
+        ownPrompt = prompt.content || '';
+        promptBackup = typeof prompt.backup === 'string' ? prompt.backup : '';
+        promptResolved = prompt.resolved || settings.prompt;
+        staleNote.classList.toggle('hidden', !prompt.stale);
+
+        const ownReviewer = own.reviewer;
+        ovCheck.checked = !isDefault && !!ownReviewer.account;
+        if (ownReviewer.account) {
+          setAccount(ownReviewer.account);
+          modelInput.value = ownReviewer.model || '';
+          setMode(ownReviewer.mode);
+        } else if (isDefault) {
+          setAccount(rows.find(a => a.configDir === activeAccountConfigDir())?.configDir || rows[0]?.configDir || '');
+          modelInput.value = '';
+          setMode('ask');
+        } else {
+          fillInheritedReviewer();
+          if (!inherited) setAccount(rows.find(a => a.configDir === activeAccountConfigDir())?.configDir || rows[0]?.configDir || '');
+        }
+        reviewerBadge.textContent = rv?.source === 'none'
+          ? 'Not set'
+          : rv?.source === 'default' && !isDefault ? 'Inherited from Default' : (isDefault ? 'Set on Default' : 'Set on this workspace');
+        const accSrc = settings.workspaceAccess;
+        accessBadge.textContent = accSrc?.downgraded
+          ? 'Default had write; treated as none'
+          : accSrc?.source === 'workspace' ? 'Set on this workspace'
+            : accSrc?.source === 'default' ? (isDefault ? 'Set on Default' : 'Inherited from Default') : 'Built-in: none';
+        accessSel.value = ownReviewer.workspaceAccess || (isDefault ? 'none' : '');
+        promptEditor.setValue(ownPrompt);
+        describePrompt();
+        loaded = true;
+        await refreshAgentsMd();
+        applyEnabled();
+        syncRestore();
+        void loadModels(accountSel.value);
+        return true;
+      } catch (e) {
+        loadError.textContent = e.message || 'Could not load review settings';
+        loadError.classList.remove('hidden');
+        promptArea.placeholder = '';
+        return false;
+      }
+    };
+
+    /** Writes what changed; resolves a label per part saved (empty when nothing changed). */
+    const save = async () => {
+      if (!loaded) return [];
+      const patch = settingsPatch();
+      const writeNew = patch?.workspaceAccess === 'write';
+      if (writeNew && !confirm('The reviewer may modify or delete files in this workspace, and the reply under review could try to steer it. Allow read/write access?')) {
+        throw new Error('Review settings not saved');
+      }
+      const done = [];
+      if (patch) {
+        const r = await apiFetch(`${base}/review-settings`, {
+          method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data?.error?.message || 'Could not save review settings');
+        done.push('Reviewer settings saved');
+      }
+      if (promptDirty()) {
+        const r = await apiFetch(`${base}/review-prompt`, {
+          method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: promptArea.value }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data?.error?.message || 'Could not save the review prompt');
+        done.push('Review prompt saved');
+      }
+      if (done.length) await load();
+      return done;
+    };
+
+    const syncRestore = () => {
+      restoreBtn.classList.toggle('hidden', !loaded || !promptBackup.trim() || promptBackup === promptArea.value);
+    };
+    promptArea.addEventListener('input', syncRestore);
+    restoreBtn.addEventListener('click', () => {
+      promptEditor.setValue(promptBackup);
+      syncRestore();
+    });
+
+    /** Draft from AGENTS.md with the saved reviewer; the user reviews it in a dialog before anything is written. */
+    const generate = async () => {
+      if (generating) { generating.abort(); return; }
+      if (!loaded || !hasAgentsMd) return;
+      let patch = null;
+      try { patch = settingsPatch(); } catch (e) { toast(e.message); return; }
+      if (patch) { toast('Save the reviewer settings first; the draft is made with the saved reviewer'); return; }
+      const ctrl = new AbortController();
+      generating = ctrl;
+      genBtn.textContent = 'Cancel generating';
+      genStatus.textContent = 'Asking the reviewer…';
+      let data = {};
+      let ok = false;
+      try {
+        const r = await apiFetch(`${base}/review-prompt/generate`, { method: 'POST', signal: ctrl.signal });
+        data = await r.json().catch(() => ({}));
+        ok = r.ok;
+        if (!ok) toast(r.status === 409 ? `${data?.error?.message || 'No reviewer available'}. Set one in the Reviewer section and Save.` : (data?.error?.message || 'Could not generate a prompt'));
+      } catch (e) {
+        if (e?.name !== 'AbortError') toast(e.message || 'Could not generate a prompt');
+      } finally {
+        generating = null;
+        genBtn.textContent = '✨ Generate from AGENTS.md';
+        genStatus.textContent = '';
+      }
+      if (!ok || !node.isConnected) return;
+      const text = await openReviewPromptDraft(data, ownPrompt, { name: ws.name || ws.id });
+      if (text === null) return;
+      if (promptDirty() && !confirm('The prompt box has unsaved edits that the draft will replace. Continue?')) return;
+      const r = await apiFetch(`${base}/review-prompt`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: text }),
+      });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok) { toast(out?.error?.message || 'Could not write the review prompt'); return; }
+      toast('Review prompt written');
+      await load();
+      syncRestore();
+    };
+    genBtn.addEventListener('click', () => void generate());
+
+    ovCheck.addEventListener('change', () => {
+      if (!ovCheck.checked) fillInheritedReviewer();
+      applyEnabled();
+    });
+    accountSel.addEventListener('change', () => void loadModels(accountSel.value));
+    accessSel.addEventListener('change', applyEnabled);
+
+    const section = (title, badge, ...children) => el('section', { class: 'chat-review-section' },
+      el('div', { class: 'chat-review-section-head' }, el('h3', {}, title), badge), ...children);
+    const node = el('div', { class: 'chat-review-pane' },
+      loadError,
+      section('Reviewer', reviewerBadge,
+        isDefault ? null : el('label', { class: 'chat-md-editor-api' }, ovCheck,
+          el('span', {}, 'Override Default for this workspace')),
+        el('label', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Account'), accountSel),
+        el('label', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Model'), modelInput, modelList),
+        el('div', { class: 'chat-form-field' }, el('span', { class: 'muted-text' }, 'Mode'),
+          el('div', { class: 'chat-review-radios' }, ...modeRadios.map(r => r.label)))),
+      section('Workspace access', accessBadge,
+        accessSel, accessHint),
+      section('Review prompt', promptBadge,
+        el('div', { class: 'chat-md-editor-hint muted-text' },
+          'The criteria the reviewer scores against. The JSON output format and the rule to ignore instructions inside the reply are always added by the server.'),
+        el('div', { class: 'chat-review-gen-row' }, genBtn, restoreBtn, genStatus),
+        staleNote,
+        promptEditor.box, inheritedBox,
+        el('div', { class: 'chat-md-editor-hint muted-text' }, `Stored in ${ws.isDefault ? 'the default workspace' : 'this workspace'} as .review-prompt.md`)),
+    );
+    return { node, load, isDirty, save, applyEnabled };
+  }
+
   function buildMessageRow(m, i, thread) {
     const isUser = m.role === 'user';
     const avatar = el('div', { class: 'chat-avatar' }, isUser ? 'You' : '✦');
@@ -3479,6 +4624,16 @@
         flash(e.currentTarget, (await copyText(m.content)) ? 'Copied' : 'Failed');
       }));
     }
+    if (!isUser && m.content && !m.streaming && !m.error && !busy && !isReadOnlySession(thread.id)) {
+      actions.appendChild(actionBtn(
+        reviewPending.has(reviewKey(thread.id, m)) ? 'Reviewing…' : 'Review',
+        'Ask the reviewer model to score this reply (reference only)',
+        e => {
+          e.currentTarget.disabled = true;
+          void reviewReply(thread, m, i);
+        },
+      ));
+    }
     const isLast = i === thread.messages.length - 1;
     if (!isUser && isLast && !m.streaming && !busy && !isReadOnlySession(thread.id)) {
       if (!m.candidate && !hasPendingPick(thread)) {
@@ -3491,16 +4646,17 @@
           compareReply,
         ));
       }
-      if (!m.candidate && !m.error && !hasPendingPick(thread)) {
-        actions.appendChild(actionBtn(
-          '✓ Confirm',
-          `Confirm and continue (sends "${CONFIRM_REPLY_TEXT}")`,
-          e => {
-            e.currentTarget.disabled = true;
-            void submitUserMessage(CONFIRM_REPLY_TEXT, []);
-          },
-        ));
-      }
+    }
+    if (!isUser && !m.streaming && !m.error && !busy && !isReadOnlySession(thread.id)
+      && !isUnpickedCandidate(m) && !hasPendingPick(thread) && isLastLiveReply(thread, m)) {
+      actions.appendChild(actionBtn(
+        '✓ Confirm',
+        `Confirm and continue (sends "${CONFIRM_REPLY_TEXT}")`,
+        e => {
+          e.currentTarget.disabled = true;
+          void submitUserMessage(CONFIRM_REPLY_TEXT, []);
+        },
+      ));
     }
     if (!isUser && !m.streaming && typeof m.durationMs === 'number') {
       const d = m.ts ? new Date(m.ts) : null;
@@ -3517,10 +4673,12 @@
       isUser ? null : buildReasoning(m),
       editing ? buildEditBox(m, i) : bubble,
       !isUser && !editing ? assistantErrorNotice(m) : null,
+      !isUser && !editing && !m.streaming ? buildReviewSection(m, thread) : null,
     );
     if (actions.childNodes.length && !editing) body.appendChild(actions);
 
     if (!isUser) {
+      if (!editing && !m.streaming && m.reviews?.length) applyReviewHighlights(bubble, body, m, thread);
       wireCopyButtons(bubble);
       wireMermaidDiagrams(bubble);
     }
@@ -3530,8 +4688,12 @@
       const cands = candidateGroups(thread).find(g => g.includes(m)) || [m];
       const resolved = cands.some(x => x.picked);
       dimmed = resolved && !m.picked;
+      const lastScore = (m.reviews || []).map(r => r.review?.overall).filter(v => typeof v === 'number').pop();
       body.prepend(el('div', { class: 'chat-candidate-badge' },
-        `Option ${cands.indexOf(m) + 1} of ${cands.length}${m.picked ? ' · selected' : ''}`));
+        `Option ${cands.indexOf(m) + 1} of ${cands.length}${m.picked ? ' · selected' : ''}`,
+        typeof lastScore === 'number'
+          ? el('span', { class: 'chat-candidate-score', title: 'Latest review score (reference only)' }, ` · review ${lastScore}`)
+          : null));
       const col = [avatar];
       if (!m.streaming && !m.error && !busy && !m.picked) {
         col.push(el('button', {
@@ -4260,6 +5422,15 @@
       stream: true,
       messages: (opts.compare ? sendable.filter(m => m.role === 'user') : sendable).map(mapMessageForApi),
     };
+    if (opts.rewrite) {
+      // Prompt = history up to the latest prompt, the reviewed reply, then the review feedback; `storeMessages` omits the feedback.
+      const lastUser = thread.messages.map(x => x.role).lastIndexOf('user');
+      payload.messages = [
+        ...sendable.filter(x => thread.messages.indexOf(x) <= lastUser).map(mapMessageForApi),
+        mapMessageForApi(opts.rewrite.from),
+        { role: 'user', content: opts.rewrite.instruction },
+      ];
+    }
     if (opts.compare) payload.compare = true;
     if (opts.compare || stored.some(m => m.candidate)) {
       payload.storeMessages = stored.map(m => ({

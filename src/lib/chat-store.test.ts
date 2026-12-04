@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { BridgeConfig } from "./config.js";
 import {
+  appendWebThreadReview,
   getChatSession,
   listChatSessions,
   parseAgentTranscript,
@@ -376,6 +377,83 @@ describe("syncWebThreadFromChatRequest", () => {
     expect(saved?.thinkMs).toBe(1500);
     expect(saved?.runInfo).toBe("Claude/sonnet:plan");
     expect(saved?.ts).toBe(1_700_000_000_000);
+  });
+
+  it("keeps stored reviews on an assistant reply across a later sync", async () => {
+    const config = makeTmpConfig();
+    const threadId = "sync-reviews";
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+      ],
+    });
+    const store = await readChatStore(config);
+    const assistant = store.threads.find((t) => t.id === threadId)?.messages.find((m) => m.role === "assistant");
+    assistant!.reviews = [
+      {
+        reviewer: {
+          account: "a",
+          provider: "cursor",
+          model: "m",
+          mode: "ask",
+          workspaceAccess: "none",
+          promptSource: "builtin",
+        },
+        ts: 1,
+        review: { scores: { correctness: 8 }, overall: 8, verdict: "adopt", issues: [] },
+      },
+    ];
+    await writeChatStore(config, store);
+
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "again" },
+      ],
+    });
+    const next = await readChatStore(config);
+    const saved = next.threads.find((t) => t.id === threadId)?.messages.find((m) => m.role === "assistant");
+    expect(saved?.reviews?.[0]?.review?.overall).toBe(8);
+  });
+
+  it("appends a review to the matching reply and survives a later sync", async () => {
+    const config = makeTmpConfig();
+    const threadId = "append-review";
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+      ],
+    });
+    const run = {
+      reviewer: {
+        account: "a",
+        provider: "cursor" as const,
+        model: "m",
+        mode: "ask" as const,
+        workspaceAccess: "none" as const,
+        promptSource: "builtin" as const,
+      },
+      ts: 1,
+      review: { scores: {}, overall: 7, verdict: "adopt" as const, issues: [] },
+    };
+    expect(await appendWebThreadReview(config, threadId, undefined, { content: " hello " }, run)).toBe(true);
+    expect(await appendWebThreadReview(config, threadId, undefined, { content: "other" }, run)).toBe(false);
+    expect(await appendWebThreadReview(config, "missing", undefined, { content: "hello" }, run)).toBe(false);
+
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+        { role: "user", content: "again" },
+      ],
+    });
+    const saved = (await readChatStore(config)).threads
+      .find((t) => t.id === threadId)
+      ?.messages.find((m) => m.role === "assistant");
+    expect(saved?.reviews).toHaveLength(1);
   });
 
   it("keeps earlier replies and adds a streaming candidate on a compare sync", async () => {
