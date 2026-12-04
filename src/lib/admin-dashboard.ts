@@ -12,6 +12,7 @@ import {
   type CursorAccountDashboardSnapshot,
 } from "./cursor-account-snapshot.js";
 import { chatApiMatches, handleChatApi } from "./chat-api.js";
+import { handleReviewApi, reviewApiMatches } from "./review-settings.js";
 import { handleWorkspaceApi, workspaceApiMatches } from "./workspaces.js";
 import { handleWorkspaceTemplatesApi, workspaceTemplatesApiMatches } from "./workspace-templates.js";
 import { handlePluginApi, pluginApiMatches } from "./plugins/plugin-api.js";
@@ -451,6 +452,10 @@ export function handleAdminDashboard(
   }
   if (pluginApiMatches(req)) {
     void handlePluginApi(req, res, config);
+    return;
+  }
+  if (reviewApiMatches(req)) {
+    void handleReviewApi(req, res, config);
     return;
   }
   if (workspaceApiMatches(req)) {
