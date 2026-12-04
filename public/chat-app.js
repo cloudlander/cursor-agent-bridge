@@ -101,6 +101,7 @@
   ];
 
   /** Poll interval for multi-endpoint session sync (API / CLI / ACP / other tabs). */
+  const CONFIRM_REPLY_TEXT = 'OK';
   const SESSION_SYNC_MS = 4000;
 
   const ACCOUNT_USAGE_POLL_MS = 60_000;
@@ -3490,6 +3491,16 @@
           compareReply,
         ));
       }
+      if (!m.candidate && !m.error && !hasPendingPick(thread)) {
+        actions.appendChild(actionBtn(
+          '✓ Confirm',
+          `Confirm and continue (sends "${CONFIRM_REPLY_TEXT}")`,
+          e => {
+            e.currentTarget.disabled = true;
+            void submitUserMessage(CONFIRM_REPLY_TEXT, []);
+          },
+        ));
+      }
     }
     if (!isUser && !m.streaming && typeof m.durationMs === 'number') {
       const d = m.ts ? new Date(m.ts) : null;
@@ -4988,9 +4999,11 @@
       }));
     }
     thread.messages.push(msg);
-    state.pendingAttachments = [];
-    state.pendingPreviewIndex = 0;
-    renderPendingAttachments();
+    if (!attachments) {
+      state.pendingAttachments = [];
+      state.pendingPreviewIndex = 0;
+      renderPendingAttachments();
+    }
     await startAssistant(thread);
   }
 
