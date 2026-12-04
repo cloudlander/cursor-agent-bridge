@@ -46,6 +46,7 @@ import {
 } from "../providers/registry.js";
 import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
 import { UnsupportedModeError } from "../providers/types.js";
+import { isWorkspaceWriteLocked } from "../review-workspace-lock.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
 import { classifyWorkspaceFile, resolveWorkspaceFilePath } from "../workspace-file.js";
 import { createWorkspacePathRewriter } from "../workspace-path-rewrite.js";
@@ -780,6 +781,18 @@ export async function handleChatCompletions(
   let tempDir: string | undefined;
   let workspaceId = "default";
   let workspaceName: string | undefined;
+  if (
+    fromWebChat &&
+    isWorkspaceWriteLocked(typeof body.workspaceId === "string" && body.workspaceId ? body.workspaceId : "default")
+  ) {
+    json(res, 409, {
+      error: {
+        message: "A review with write access is running in this workspace; try again when it finishes",
+        code: "workspace_busy",
+      },
+    });
+    return;
+  }
   try {
     const ws = await resolveAgentWorkspace(config, {
       workspaceId: fromWebChat && typeof body.workspaceId === "string" ? body.workspaceId : undefined,
