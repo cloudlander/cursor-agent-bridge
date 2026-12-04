@@ -262,31 +262,9 @@ export function diffSnapshots(before: FileSnapshot, after: FileSnapshot): string
   return changed.sort();
 }
 
-export type RunReviewInput = {
-  workspaceId: string;
-  /** The user message the reply answered. */
-  userRequest: string;
-  /** The assistant reply under review. */
-  reply: string;
-  signal?: AbortSignal;
-};
-
-type RunAgent = (...args: Parameters<typeof runAgentSync>) => Promise<AgentRunResult>;
-
-/**
- * Run one review with the workspace's resolved reviewer. The reviewer account is
- * fixed (no pool rotation) and a missing or invalid setup is reported, never
- * swapped for another account.
- */
-export async function runReview(
-  config: BridgeConfig,
-  input: RunReviewInput,
-  deps: { runAgent?: RunAgent } = {},
-): Promise<ReviewRun> {
-  const runAgent = deps.runAgent ?? runAgentSync;
-  if (!input.reply.trim()) throw new ReviewError("invalid_request", "There is no reply to review", 400);
-
-  const settings = await getReviewSettings(config, input.workspaceId);
+/** The workspace's fixed reviewer account, or a ReviewError when none is set or it is gone. */
+export async function resolveReviewer(config: BridgeConfig, workspaceId: string) {
+  const settings = await getReviewSettings(config, workspaceId);
   if (settings.reviewer.source === "none") {
     throw new ReviewError(
       "reviewer_not_configured",
@@ -304,6 +282,40 @@ export async function runReview(
     );
   }
   const provider = providerIdForConfigDir(configDir);
+  const runModel = provider === "claude" ? model.replace(/^claude\//i, "") || "default" : model;
+  return { settings, account, model, mode, configDir, provider, runModel };
+}
+
+export type RunReviewInput = {
+  workspaceId: string;
+  /** The user message the reply answered. */
+  userRequest: string;
+  /** The assistant reply under review. */
+  reply: string;
+  signal?: AbortSignal;
+  /** Called once the setup is validated and the workspace lock is held, just before the reviewer runs. */
+  onStarted?: () => void;
+};
+
+type RunAgent = (...args: Parameters<typeof runAgentSync>) => Promise<AgentRunResult>;
+
+/**
+ * Run one review with the workspace's resolved reviewer. The reviewer account is
+ * fixed (no pool rotation) and a missing or invalid setup is reported, never
+ * swapped for another account.
+ */
+export async function runReview(
+  config: BridgeConfig,
+  input: RunReviewInput,
+  deps: { runAgent?: RunAgent } = {},
+): Promise<ReviewRun> {
+  const runAgent = deps.runAgent ?? runAgentSync;
+  if (!input.reply.trim()) throw new ReviewError("invalid_request", "There is no reply to review", 400);
+
+  const { settings, account, model, mode, configDir, provider, runModel } = await resolveReviewer(
+    config,
+    input.workspaceId,
+  );
   const access = settings.workspaceAccess.value;
   const snapshot: ReviewerSnapshot = {
     account,
@@ -313,7 +325,6 @@ export async function runReview(
     workspaceAccess: access,
     promptSource: settings.prompt.source,
   };
-  const runModel = provider === "claude" ? model.replace(/^claude\//i, "") || "default" : model;
   const prompt = buildReviewPrompt({
     criteria: settings.prompt.content,
     userRequest: input.userRequest,
@@ -323,6 +334,7 @@ export async function runReview(
 
   const release = acquireReviewLock(input.workspaceId, access === "write");
   try {
+    input.onStarted?.();
     const chatOnly = access === "none";
     const sharedDir = chatOnly ? undefined : (await workspaceAgentDir(config, input.workspaceId)).dir;
     const before = access === "write" && sharedDir ? snapshotDir(sharedDir) : undefined;

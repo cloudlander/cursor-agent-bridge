@@ -224,6 +224,14 @@ describe("review prompt file", () => {
     expect((await getReviewSettings(config, ws.id)).prompt.source).toBe("default");
   });
 
+  it("creates the default workspace directory when it does not exist yet", async () => {
+    const config = testConfig(path.join(fs.mkdtempSync(path.join(os.tmpdir(), "review-settings-")), "not-yet"));
+    tmpDirs.push(path.dirname(config.workspace));
+    const written = await writeReviewPrompt(config, DEFAULT_WORKSPACE_ID, "rubric");
+    expect(written.exists).toBe(true);
+    expect(fs.readFileSync(written.path, "utf8")).toBe("rubric");
+  });
+
   it("rejects oversized content, non-strings and symlinks in user workspaces", async () => {
     const config = tmpConfig();
     const ws = await createWorkspace(config, "LLLM");

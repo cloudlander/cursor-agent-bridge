@@ -3167,3 +3167,84 @@ body.chat-right-panel-dragging * {
   border: 1px solid var(--border, #30363d);
   border-radius: 4px;
 }
+
+/* Review of an assistant reply */
+.chat-review { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.chat-review-card {
+  border: 1px solid var(--border); border-left-width: 3px; border-radius: 8px; background: var(--panel);
+  padding: 8px 10px; font-size: 13px; display: flex; flex-direction: column; gap: 6px;
+}
+.chat-review-card[open] > .chat-review-head { margin-bottom: 2px; }
+.chat-review-pending { color: var(--muted); font-style: italic; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-review-head { display: flex; align-items: center; gap: 8px; cursor: pointer; flex-wrap: wrap; }
+.chat-review-score {
+  min-width: 34px; text-align: center; padding: 1px 8px; border-radius: 999px; font-weight: 600;
+  font-variant-numeric: tabular-nums; border: 1px solid var(--border); color: var(--text);
+}
+.chat-review-score.adopt { color: var(--green); border-color: var(--green); }
+.chat-review-score.edits { color: var(--yellow); border-color: var(--yellow); }
+.chat-review-score.reject { color: var(--red); border-color: var(--red); }
+.chat-review-verdict { font-weight: 600; }
+.chat-review-meta { font-size: 11px; color: var(--dim); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.chat-review-time { font-size: 11px; margin-left: auto; }
+.chat-review-scores { display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-review-chip { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--panel-2); color: var(--muted); }
+.chat-review-summary { color: var(--text); }
+.chat-review-issues { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.chat-review-issue { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.chat-review-sev { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; padding: 0 6px; border-radius: 4px; background: var(--panel-2); color: var(--muted); }
+.chat-review-issue.sev-high .chat-review-sev { color: var(--red); }
+.chat-review-issue.sev-medium .chat-review-sev { color: var(--yellow); }
+.chat-review-quote { font-family: var(--mono); font-size: 12px; padding: 0 4px; border-radius: 4px; background: var(--code-bg); color: var(--hl-string); word-break: break-word; }
+.chat-review-quote.located { cursor: pointer; text-decoration: underline dotted; }
+.chat-review-quote.missing { opacity: 0.6; text-decoration: line-through; }
+.chat-review-hl-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; margin-left: auto; }
+.chat-review-hl-status { font-size: 11px; }
+.chat-review-issue.flash { animation: chat-review-flash 1.4s ease-out; }
+mark.chat-review-hl {
+  color: inherit; cursor: pointer; border-radius: 2px; padding: 0 1px;
+  background: rgba(210, 153, 34, 0.28); border-bottom: 2px solid var(--yellow);
+}
+mark.chat-review-hl.sev-high { background: rgba(248, 81, 73, 0.26); border-bottom-color: var(--red); }
+mark.chat-review-hl.sev-low { background: rgba(88, 166, 255, 0.2); border-bottom-color: var(--dim); }
+mark.chat-review-hl.flash { animation: chat-review-flash 1.4s ease-out; }
+@keyframes chat-review-flash {
+  0%, 30% { outline: 2px solid var(--yellow); outline-offset: 1px; }
+  100% { outline: 2px solid transparent; outline-offset: 1px; }
+}
+.chat-review-raw { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; max-height: 240px; overflow: auto; }
+.chat-review-note { font-size: 11px; color: var(--dim); }
+.chat-review-warn { font-size: 12px; color: var(--yellow); }
+.chat-review-warn.hidden { display: none; }
+.chat-review-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-review-dialog { width: min(460px, 100%); max-height: min(90vh, 720px); overflow-y: auto; }
+.chat-review-radios { display: flex; gap: 14px; }
+.chat-review-radio { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.chat-candidate-score { font-weight: 600; color: var(--text); }
+
+/* Review tab of the workspace dialog */
+.chat-md-editor-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); }
+.chat-md-editor-tab {
+  font: inherit; font-size: 13px; padding: 6px 12px; border: 0; border-bottom: 2px solid transparent;
+  background: transparent; color: var(--muted); cursor: pointer; margin-bottom: -1px;
+}
+.chat-md-editor-tab:hover { color: var(--text); }
+.chat-md-editor-tab.active { color: var(--text); border-bottom-color: var(--blue); }
+.chat-md-editor-pane { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; }
+.chat-md-editor-pane.hidden, .chat-review-pane.hidden { display: none; }
+.chat-review-pane { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 4px; }
+.chat-review-section { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.chat-review-section-head { display: flex; align-items: center; gap: 8px; }
+.chat-review-section-head h3 { margin: 0; font-size: 13px; }
+.chat-review-badge { font-size: 10px; padding: 0 6px; border-radius: 4px; line-height: 16px; border: 1px solid var(--border); color: var(--muted); }
+.chat-review-prompt-input { width: 100%; resize: vertical; font-family: var(--mono); line-height: 1.45; min-height: 140px; }
+.chat-md-prompt-box { flex: none; resize: vertical; min-height: 140px; max-height: 70vh; }
+.chat-review-inherited summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.chat-review-inherited.hidden { display: none; }
+.chat-review-gen-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.chat-review-gen-row .hidden { display: none; }
+.chat-review-draft-dialog { width: min(720px, 100%); max-height: min(92vh, 860px); }
+.chat-review-diff { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; line-height: 1.4; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.chat-diff-add { background: rgba(63, 185, 80, 0.16); }
+.chat-diff-del { background: rgba(248, 81, 73, 0.16); text-decoration: line-through; opacity: 0.8; }
+.chat-diff-same { color: var(--muted); }
