@@ -11,7 +11,12 @@ import {
   saveChatUpload,
   tempChatUploadPath,
 } from "./chat-attachments.js";
-import { ChatMoveError, deleteChatWithFiles, moveChatToWorkspace } from "./chat-move.js";
+import {
+  ChatMoveError,
+  copyChatToWorkspace,
+  deleteChatWithFiles,
+  moveChatToWorkspace,
+} from "./chat-move.js";
 import {
   getChatSession,
   listChatSessions,
@@ -351,7 +356,11 @@ export async function handleChatApi(
     return;
   }
 
-  if (req.method === "POST" && pathname === "/api/chat/move") {
+  if (
+    req.method === "POST" &&
+    (pathname === "/api/chat/move" || pathname === "/api/chat/copy")
+  ) {
+    const isCopy = pathname === "/api/chat/copy";
     let body: { threadId?: unknown; fromWorkspaceId?: unknown; toWorkspaceId?: unknown };
     try {
       body = JSON.parse(await readBody(req)) as typeof body;
@@ -373,13 +382,18 @@ export async function handleChatApi(
       return;
     }
     try {
-      json(res, 200, await moveChatToWorkspace(config, { threadId, fromWorkspaceId, toWorkspaceId }));
+      const opts = { threadId, fromWorkspaceId, toWorkspaceId };
+      json(
+        res,
+        200,
+        isCopy ? await copyChatToWorkspace(config, opts) : await moveChatToWorkspace(config, opts),
+      );
     } catch (e) {
       if (e instanceof ChatMoveError) {
         json(res, e.statusCode, { error: { message: e.message, code: e.code } });
       } else {
         const msg = e instanceof Error ? e.message : String(e);
-        json(res, 500, { error: { message: msg, code: "move_failed" } });
+        json(res, 500, { error: { message: msg, code: isCopy ? "copy_failed" : "move_failed" } });
       }
     }
     return;

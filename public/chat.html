@@ -80,7 +80,6 @@
             <option value="plan">plan</option>
             <option value="ask">ask</option>
           </select>
-          <button type="button" class="btn small" id="chat-export" title="Export as Markdown">Export</button>
           <button type="button" class="btn small" id="chat-theme" title="Dark theme — click for Light" aria-label="Switch to Light theme">☀️</button>
           <button
             type="button"
@@ -97,6 +96,19 @@
           </button>
         </div>
       </header>
+      <div class="chat-menu-anchor">
+        <div class="chat-menu-wrap">
+          <button type="button" class="btn small chat-menu-btn" id="chat-more-menu" title="More actions" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="chat-menu">⋯</button>
+          <div class="chat-menu" id="chat-menu" role="menu" hidden>
+            <button type="button" class="chat-menu-item" role="menuitem" data-action="import">Import from file…</button>
+            <button type="button" class="chat-menu-item" role="menuitem" data-action="export">Export…</button>
+            <button type="button" class="chat-menu-item" role="menuitem" data-action="copy">Copy to…</button>
+            <button type="button" class="chat-menu-item" role="menuitem" data-action="move">Move to…</button>
+            <button type="button" class="chat-menu-item" role="menuitem" data-action="archive">Archive</button>
+          </div>
+          <input type="file" id="chat-import-file" accept=".json,.md,.markdown,application/json,text/markdown" hidden>
+        </div>
+      </div>
       <div class="chat-messages-wrap" id="chat-messages-wrap">
         <div class="chat-messages" id="chat-messages"></div>
         <button type="button" class="chat-scroll-bottom hidden" id="chat-scroll-bottom" title="Scroll to bottom">↓</button>
@@ -174,6 +186,7 @@
   <script src="/static/vendor/xterm.js"></script>
   <script src="/static/vendor/xterm-addon-fit.js"></script>
   <script src="/static/chat-terminal.js"></script>
+  <script src="/static/chat-transfer.js"></script>
   <script src="/static/chat-app.js"></script>
   <script src="/static/chat-tools.js"></script>
 </body>

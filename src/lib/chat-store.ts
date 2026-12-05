@@ -1406,6 +1406,19 @@ export async function relocateWebThread(
   });
 }
 
+/** Add a new thread to a workspace store and make it the active chat; an existing id is replaced. */
+export async function addWebThread(
+  config: BridgeConfig,
+  workspaceId: string,
+  thread: WebChatThread,
+): Promise<void> {
+  await withWorkspaceStore(config, workspaceId, (store, filePath) => {
+    store.threads = [thread, ...store.threads.filter((t) => t.id !== thread.id)];
+    store.activeId = thread.id;
+    writeJsonAtomic(filePath, store);
+  });
+}
+
 export async function migrateLocalThreads(
   config: BridgeConfig,
   imported: WebChatThread[],

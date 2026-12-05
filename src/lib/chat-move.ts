@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -7,6 +8,7 @@ import {
 } from "./chat-attachments.js";
 import type { BridgeConfig } from "./config.js";
 import {
+  addWebThread,
   deleteWebThread,
   displayWebThreadTitle,
   PLACEHOLDER_CHAT_TITLE,
@@ -63,22 +65,32 @@ function jsonEscaped(s: string): string {
 /** Replace old file locations (absolute, URL-encoded and workspace-relative) inside a thread. */
 function rewriteThreadPaths(
   thread: WebChatThread,
-  moved: Array<{ from: string; to: string; fromRel: string; toRel: string }>,
+  moved: CopiedFile[],
   srcDir: string,
 ): WebChatThread {
   let json = JSON.stringify(thread);
-  for (const m of moved) {
+  // Two passes through placeholders so a new name that equals another file's old name
+  // (same-workspace copies: `a.png` -> `a-1.png`) is not rewritten twice.
+  const pending: Array<{ marker: string; to: string }> = [];
+  const swap = (old: string, to: string) => {
+    const marker = `@@chat-move-${pending.length}@@`;
+    pending.push({ marker, to });
+    json = json.split(old).join(marker);
+  };
+  moved.forEach((m) => {
     const oldForms = new Set([m.from, path.join(srcDir, m.fromRel)]);
     for (const old of oldForms) {
-      json = json.split(jsonEscaped(old)).join(jsonEscaped(m.to));
-      json = json.split(encodeURIComponent(old)).join(encodeURIComponent(m.to));
+      swap(jsonEscaped(old), jsonEscaped(m.to));
+      swap(encodeURIComponent(old), encodeURIComponent(m.to));
     }
     if (m.fromRel !== m.toRel) {
-      json = json
-        .split(jsonEscaped(m.fromRel.split(path.sep).join("/")))
-        .join(jsonEscaped(m.toRel.split(path.sep).join("/")));
+      swap(
+        jsonEscaped(m.fromRel.split(path.sep).join("/")),
+        jsonEscaped(m.toRel.split(path.sep).join("/")),
+      );
     }
-  }
+  });
+  for (const { marker, to } of pending) json = json.split(marker).join(to);
   return JSON.parse(json) as WebChatThread;
 }
 
@@ -143,6 +155,28 @@ function moveEntry(from: string, to: string): void {
     if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
     fs.cpSync(from, to, { recursive: true, errorOnExist: true });
     fs.rmSync(from, { recursive: true, force: true });
+  }
+}
+
+type CopiedFile = { from: string; to: string; fromRel: string; toRel: string };
+
+/** Copy the uploads/outputs a thread links into `dstDir`; each copy is pushed to `copied` as it lands so the caller can roll back. */
+function copyManagedFiles(
+  thread: WebChatThread,
+  srcDir: string,
+  dstDir: string,
+  copied: CopiedFile[],
+): void {
+  const managedRoots = managedStorageRoots(srcDir).map(realOrResolved);
+  const files = [...collectReferencedManagedPaths([thread], srcDir)].filter((f) =>
+    managedRoots.some((root) => isInside(root, f)),
+  );
+  for (const file of files) {
+    const fromRel = path.relative(srcDir, file);
+    const dest = uniqueDestPath(path.join(dstDir, fromRel));
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(file, dest, fs.constants.COPYFILE_FICLONE);
+    copied.push({ from: file, to: dest, fromRel, toRel: path.relative(dstDir, dest) });
   }
 }
 
@@ -267,25 +301,15 @@ export async function moveChatToWorkspace(
   const srcDir = realOrResolved(src.workspaceDir);
   const dstDir = realOrResolved(dst.workspaceDir);
 
-  const managedRoots = managedStorageRoots(srcDir).map(realOrResolved);
-  const files = [...collectReferencedManagedPaths([thread], srcDir)].filter((f) =>
-    managedRoots.some((root) => isInside(root, f)),
-  );
   const stillShared = collectReferencedManagedPaths(
     srcStore.threads.filter((t) => t.id !== threadId),
     srcDir,
   );
 
-  const copied: Array<{ from: string; to: string; fromRel: string; toRel: string }> = [];
+  const copied: CopiedFile[] = [];
   let named: string[] = [];
   try {
-    for (const file of files) {
-      const fromRel = path.relative(srcDir, file);
-      const dest = uniqueDestPath(path.join(dstDir, fromRel));
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(file, dest, fs.constants.COPYFILE_FICLONE);
-      copied.push({ from: file, to: dest, fromRel, toRel: path.relative(dstDir, dest) });
-    }
+    copyManagedFiles(thread, srcDir, dstDir, copied);
     named = sessionNamedEntries(
       srcDir,
       thread,
@@ -310,4 +334,67 @@ export async function moveChatToWorkspace(
     moveEntry(entry, uniqueDestPath(path.join(dstDir, path.basename(entry))));
   }
   return { workspaceId: to.id, threadId, movedFiles: copied.length, movedNamedEntries: named.length };
+}
+
+export type CopyChatResult = {
+  workspaceId: string;
+  /** Id of the new chat. */
+  threadId: string;
+  copiedFiles: number;
+};
+
+/**
+ * Copy a web chat and the uploads/outputs it references into a workspace, which may be
+ * the chat's own. The source chat and its files stay; the copy gets a new id, and a
+ * copy within the same workspace is titled "<title> (copy)".
+ */
+export async function copyChatToWorkspace(
+  config: BridgeConfig,
+  opts: { threadId: string; fromWorkspaceId: string; toWorkspaceId: string },
+): Promise<CopyChatResult> {
+  const { threadId, fromWorkspaceId, toWorkspaceId } = opts;
+  const [from, to] = await Promise.all([
+    getWorkspace(config, fromWorkspaceId),
+    getWorkspace(config, toWorkspaceId),
+  ]);
+  if (!from || !to) {
+    throw new ChatMoveError("Workspace not found", 404, "not_found");
+  }
+  if (getGeneration(threadId)?.status === "running") {
+    throw new ChatMoveError("Stop the running reply before copying this chat", 409, "chat_busy");
+  }
+
+  const srcStore = await readWorkspaceChatStore(config, from.id);
+  const thread = srcStore.threads.find((t) => t.id === threadId);
+  if (!thread) {
+    throw new ChatMoveError("Chat not found in the source workspace", 404, "not_found");
+  }
+
+  const [src, dst] = await Promise.all(
+    [from, to].map((w) =>
+      resolveAgentWorkspace(config, { workspaceId: w.id, chatOnly: false, fromWebChat: true }),
+    ),
+  );
+  const srcDir = realOrResolved(src.workspaceDir);
+  const dstDir = realOrResolved(dst.workspaceDir);
+
+  const copied: CopiedFile[] = [];
+  const now = Date.now();
+  const copy: WebChatThread = {
+    ...thread,
+    id: crypto.randomUUID(),
+    title:
+      from.id === to.id ? `${displayWebThreadTitle(thread)} (copy)` : thread.title,
+    pinned: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  try {
+    copyManagedFiles(thread, srcDir, dstDir, copied);
+    await addWebThread(config, to.id, rewriteThreadPaths(copy, copied, srcDir));
+  } catch (e) {
+    for (const c of copied) fs.rmSync(c.to, { force: true });
+    throw e;
+  }
+  return { workspaceId: to.id, threadId: copy.id, copiedFiles: copied.length };
 }
