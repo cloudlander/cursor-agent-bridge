@@ -140,7 +140,7 @@
     /** threadId -> AbortController */
     streams: new Map(),
     searchQuery: '',
-    activeOnly: false,
+    recentOnly: false,
     showArchived: (() => { try { return localStorage.getItem(SHOW_ARCHIVED_KEY) === '1'; } catch { return false; } })(),
     sourceFilter: '',
     stickToBottom: true,
@@ -1190,7 +1190,7 @@
   }
 
   function isWorkspaceCollapsed(id) {
-    if (state.searchQuery.trim() || state.activeOnly || state.sourceFilter) return false;
+    if (state.searchQuery.trim() || state.sourceFilter) return false;
     if (state.folds.workspaces[id]) return true;
     if (state.folds.expanded[id]) return false;
     return id !== state.currentWorkspaceId;
@@ -1212,7 +1212,7 @@
   }
 
   function isGroupCollapsed(workspaceId, label) {
-    if (state.searchQuery.trim() || state.activeOnly || state.sourceFilter) return false;
+    if (state.searchQuery.trim() || state.sourceFilter) return false;
     return !!state.folds.groups[groupKey(workspaceId, label)];
   }
 
@@ -2002,7 +2002,7 @@
   function syncActiveFilterButton() {
     const btn = $('chat-active-filter');
     if (!btn) return;
-    const on = state.activeOnly;
+    const on = state.recentOnly;
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
     const count = state.streams.size;
     let label = btn.querySelector('.chat-foot-btn-label');
@@ -2011,7 +2011,7 @@
       label = el('span', { class: 'chat-foot-btn-label' });
       btn.appendChild(label);
     }
-    label.textContent = on ? 'All' : 'Active';
+    label.textContent = on ? 'All' : 'Recent';
     let dot = btn.querySelector('.chat-thread-busy');
     if (count > 0 && !dot) {
       dot = el('span', { class: 'chat-thread-busy chat-foot-btn-dot' });
@@ -2023,9 +2023,7 @@
     btn.classList.toggle('has-active', count > 0);
     btn.title = on
       ? 'Show all sessions'
-      : count > 0
-        ? `Show only active (generating) sessions, expanded (${count} running)`
-        : 'Show only active (generating) sessions, expanded';
+      : 'Show only sessions from today (workspaces stay visible)';
   }
 
   function syncShowArchivedButton() {
@@ -2046,7 +2044,7 @@
   }
 
   function toggleActiveFilter() {
-    state.activeOnly = !state.activeOnly;
+    state.recentOnly = !state.recentOnly;
     syncActiveFilterButton();
     renderThreadList();
   }
@@ -2147,6 +2145,7 @@
     if (!list) return;
     const q = state.searchQuery.trim();
     const activityAt = s => s.updatedAt ?? s.createdAt ?? 0;
+    const todayStart = new Date().setHours(0, 0, 0, 0);
     const nodes = [];
     let anyMatch = false;
 
@@ -2157,10 +2156,10 @@
       const workspaceHit = workspaceMatchesSearch(ws, q);
       const sessions = sessionsForWorkspace(ws.id)
         .filter(s => (s.messageCount > 0 || s.id === state.activeId) && (workspaceHit || threadMatchesSearch(s, q)))
-        .filter(s => !state.activeOnly || state.streams.has(s.id))
+        .filter(s => !state.recentOnly || activityAt(s) >= todayStart)
         .filter(s => !state.sourceFilter || (s.source || 'web') === state.sourceFilter)
         .sort((a, b) => activityAt(b) - activityAt(a));
-      if (loaded && !sessions.length && (state.activeOnly || state.sourceFilter || (q && !workspaceHit))) continue;
+      if (loaded && !sessions.length && (state.sourceFilter || (q && !workspaceHit))) continue;
       anyMatch = true;
       const collapsed = isWorkspaceCollapsed(ws.id);
       const count = loaded ? sessions.length : null;
@@ -2235,7 +2234,7 @@
           body.push(workspaceLoadingItem());
         } else if (!sessions.length) {
           body.push(el('li', { class: 'chat-thread-empty muted-text' },
-            !loaded ? 'Could not load chats' : (state.activeOnly ? 'No active sessions' : (q && !workspaceHit) || state.sourceFilter ? 'No matching chats' : 'No chats yet')));
+            !loaded ? 'Could not load chats' : (state.recentOnly && !q ? 'No chats today' : (q && !workspaceHit) || state.sourceFilter ? 'No matching chats' : 'No chats yet')));
         } else {
           const groups = new Map();
           for (const s of sessions) {
@@ -2292,7 +2291,7 @@
 
     if (!nodes.length) {
       list.replaceChildren(el('li', { class: 'chat-thread-empty muted-text' },
-        state.activeOnly ? 'No active sessions' : q ? 'No matching chats or workspaces' : state.sourceFilter ? 'No matching chats' : 'No chats yet'));
+        q ? 'No matching chats or workspaces' : state.sourceFilter ? 'No matching chats' : 'No chats yet'));
       return;
     }
     if (q && !anyMatch) {
