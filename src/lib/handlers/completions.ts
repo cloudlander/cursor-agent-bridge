@@ -35,7 +35,12 @@ import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveClaudeModel } from "../claude-model.js";
 import { getProvider, providerForConfigDir } from "../providers/registry.js";
 import { UnsupportedModeError } from "../providers/types.js";
-import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
+import {
+  claudeModelRejection,
+  pickV1Account,
+  routeV1Model,
+  writeAccountBusy,
+} from "../v1-model-route.js";
 import { parseExecutionModeFromRequest } from "../execution-mode.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
 import {
@@ -43,7 +48,6 @@ import {
   BRIDGE_AGENT_PROMPT_SEPARATOR,
 } from "../bridge-context-preamble.js";
 import {
-  getNextAccountConfigDir,
   reportRequestStart,
   reportRequestEnd,
   reportRateLimit,
@@ -315,8 +319,14 @@ export async function handleCompletions(
 
   const streamMeta = { id, created, model: displayModel };
 
+  const picked = pickV1Account(claudeRoute ? "claude" : "cursor");
+  if (!picked) {
+    writeAccountBusy(res);
+    return;
+  }
+  const { configDir } = picked;
+
   if (body.stream) {
-    const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
     const streamStart = Date.now();
@@ -417,7 +427,6 @@ export async function handleCompletions(
     return;
   }
 
-  const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
   logAccountAssigned(configDir);
   reportRequestStart(configDir);
   const syncStart = Date.now();
@@ -425,19 +434,23 @@ export async function handleCompletions(
   const abortController = new AbortController();
   abortOnClientDisconnect(res, abortController);
 
-  const out = await runAgentSync(
-    config,
-    workspaceDir,
-    effectiveChatOnly,
-    cmdArgs,
-    tempDir,
-    promptForAgent,
-    configDir,
-    abortController.signal,
-    modelCatalogName,
-  );
+  let out;
+  try {
+    out = await runAgentSync(
+      config,
+      workspaceDir,
+      effectiveChatOnly,
+      cmdArgs,
+      tempDir,
+      promptForAgent,
+      configDir,
+      abortController.signal,
+      modelCatalogName,
+    );
+  } finally {
+    reportRequestEnd(configDir);
+  }
   const syncLatency = Date.now() - syncStart;
-  reportRequestEnd(configDir);
 
   if (out.stderr && isRateLimited(out.stderr)) {
     reportRateLimit(configDir, 60000);

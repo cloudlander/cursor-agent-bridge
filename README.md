@@ -561,13 +561,15 @@ When you start the proxy (`npx cursor-api-proxy`), it finds all accounts under t
 
 ### Adding a Claude Code account
 
-In the dashboard, use **Add Claude Code** on the Agent accounts card. The form installs the Claude Code runtime on first use, verifies your credentials with one test message, then adds the account. See [docs/claude-provider.md](./docs/claude-provider.md).
+In the dashboard, use **Add Claude Code** on the Agent accounts card. The form installs the Claude Code runtime on first use, verifies your credentials with one test message, then adds the account. **Settings** on a Claude Code account row reopens the same form to edit its display name, credentials and advanced variables (the sign-in method is fixed); a credential change is verified with one test message before it is saved, and changes apply to the next run. See [docs/claude-provider.md](./docs/claude-provider.md).
 
 Use a Claude account from `/v1` by prefixing the model with `claude/` (for example `claude/sonnet`, `claude/opus-high`); `GET /v1/models` lists the ids. Plain model ids keep running on Cursor accounts. A Claude run also loads the workspace `AGENTS.md`, `alwaysApply` Cursor rules, Skills and enabled MCP servers.
 
 ### Disabling an account
 
 In the dashboard's Cursor account card, tick **Disabled** on an account to take it out of service without removing its login. A disabled account is hidden from the Chat account switcher and skipped by the `/v1` account pool. The last enabled account cannot be disabled. State is stored in `~/.cursor-api-proxy/disabled-accounts.json` (`POST /api/cursor-account/disabled` with `{ "configDir", "disabled" }`, unauthenticated like the rest of the dashboard).
+
+Each account row also has a **Max** field: the most concurrent `/v1` and web chat requests that account may run (Cursor and Claude Code accounts alike; `0`, the default, means unlimited). The row shows how many requests are running and queued. When an account is full, the `/v1` pool skips it; when every enabled account of the requested provider is full, `/v1/*` answers `429` with `Retry-After: 5` and `{ "error": { "code": "account_busy", "type": "rate_limit_error" } }`. Web chat (`/api/agent/chat`) instead waits in a first-in, first-out queue for its chosen account: the stream sends `{ "object": "bridge.queue", "position": N }` while waiting and `position: 0` when it starts, and **Stop** cancels the wait. A continued tool session counts as the same request and is not checked again. Limits are stored in `~/.cursor-api-proxy/account-concurrency.json` and apply immediately (`POST /api/cursor-account/concurrency` with `{ "configDir", "limit" }`, unauthenticated like the rest of the dashboard).
 
 ### Manual config directories
 

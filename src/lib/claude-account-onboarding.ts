@@ -47,7 +47,7 @@ export type ClaudeProfileOption = {
 };
 
 /** Switch variables the bridge sets itself for a profile. */
-const PROFILE_FIXED_ENV: Partial<Record<ClaudeAuthProfile, Record<string, string>>> = {
+export const PROFILE_FIXED_ENV: Partial<Record<ClaudeAuthProfile, Record<string, string>>> = {
   bedrock: { CLAUDE_CODE_USE_BEDROCK: "1" },
   vertex: { CLAUDE_CODE_USE_VERTEX: "1" },
 };
@@ -191,24 +191,22 @@ type ValidatedInput = {
   secrets: Record<string, string>;
 };
 
-function validateInput(config: BridgeConfig, input: ClaudeOnboardInput): ValidatedInput {
-  if (!isClaudeAuthProfile(input.profile)) {
-    throw new ApiError(400, "Pick a sign-in method");
-  }
-  const profile = input.profile;
-  const spec = CLAUDE_PROFILE_ENV[profile];
-  const fixed = PROFILE_FIXED_ENV[profile] ?? {};
-  const allowed = new Set<string>([
-    ...spec.required,
-    ...spec.optional,
-    ...CLAUDE_FORM_ADVANCED_ENV,
-  ]);
+/** Variables the form may set for `profile`, fixed switches excluded. */
+export function claudeFormKeys(profile: ClaudeAuthProfile): string[] {
+  const option = claudeProfileOptions().find((p) => p.id === profile)!;
+  return [...option.required, ...option.optional, ...CLAUDE_FORM_ADVANCED_ENV];
+}
 
-  const raw = input.secrets;
+/** Trimmed form values for `profile`; blank values are kept as "". */
+export function readClaudeFormValues(
+  profile: ClaudeAuthProfile,
+  raw: unknown,
+): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ApiError(400, "secrets must be an object");
   }
-  const secrets: Record<string, string> = {};
+  const allowed = new Set(claudeFormKeys(profile));
+  const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!allowed.has(key)) {
       throw new ApiError(400, `${key} is not a setting for this sign-in method`);
@@ -217,13 +215,24 @@ function validateInput(config: BridgeConfig, input: ClaudeOnboardInput): Validat
       throw new ApiError(400, `${key} must be a string`);
     }
     const trimmed = value.trim();
-    if (!trimmed) continue;
     if (trimmed.length > MAX_VALUE_CHARS) {
       throw new ApiError(400, `${key} is too long`);
     }
-    secrets[key] = trimmed;
+    out[key] = trimmed;
   }
-  Object.assign(secrets, fixed);
+  return out;
+}
+
+function validateInput(config: BridgeConfig, input: ClaudeOnboardInput): ValidatedInput {
+  if (!isClaudeAuthProfile(input.profile)) {
+    throw new ApiError(400, "Pick a sign-in method");
+  }
+  const profile = input.profile;
+  const secrets: Record<string, string> = {};
+  for (const [key, value] of Object.entries(readClaudeFormValues(profile, input.secrets))) {
+    if (value) secrets[key] = value;
+  }
+  Object.assign(secrets, PROFILE_FIXED_ENV[profile] ?? {});
   const missing = missingClaudeProfileEnv(profile, secrets);
   if (missing) throw new ApiError(400, `${missing} is required`);
 

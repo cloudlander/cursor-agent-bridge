@@ -44,7 +44,12 @@ import {
   providerForConfigDir,
   providerIdForConfigDir,
 } from "../providers/registry.js";
-import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
+import {
+  claudeModelRejection,
+  pickV1Account,
+  routeV1Model,
+  writeAccountBusy,
+} from "../v1-model-route.js";
 import { UnsupportedModeError } from "../providers/types.js";
 import { isWorkspaceWriteLocked } from "../review-workspace-lock.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
@@ -58,7 +63,7 @@ import {
   resolveAllowedAccountConfigDir,
 } from "../account-config-dir.js";
 import {
-  getNextAccountConfigDir,
+  acquireAccountSlot,
   reportRequestStart,
   reportRequestEnd,
   reportRateLimit,
@@ -92,6 +97,7 @@ import {
 import {
   appendWebGenerationContextUsage,
   appendWebGenerationDelta,
+  setWebGenerationQueuePosition,
   detachWebChatClient,
   finishWebGeneration,
   getGeneration,
@@ -526,12 +532,23 @@ export async function handleChatCompletions(
     return;
   }
   const claudeRoute = route?.ok && route.provider === "claude" ? route : undefined;
-  const selectConfigDir = (): string | undefined => {
-    if (claudeRoute) return getNextAccountConfigDir("claude");
-    if (pathname === "/api/agent/chat") {
-      return webChatAccountConfigDir ?? getNextAccountConfigDir();
+  // `undefined` = every pool account is at its concurrency limit.
+  const pickConfigDir = (): { configDir: string | undefined } | undefined =>
+    webChatAccountConfigDir
+      ? { configDir: webChatAccountConfigDir }
+      : pickV1Account(claudeRoute ? "claude" : "cursor");
+  // A web chat account that is full queues until a slot frees or `signal`
+  // aborts; pool picks already skipped full accounts.
+  const startAccountRequest = (
+    configDir: string | undefined,
+    signal: AbortSignal,
+    onPosition?: (position: number) => void,
+  ): Promise<boolean> => {
+    if (webChatAccountConfigDir) {
+      return acquireAccountSlot(configDir, signal, onPosition);
     }
-    return getNextAccountConfigDir();
+    reportRequestStart(configDir);
+    return Promise.resolve(true);
   };
   const accountProvider = claudeRoute
     ? getProvider("claude")
@@ -873,12 +890,20 @@ export async function handleChatCompletions(
     : undefined;
 
   if (structuredToolStart) {
-    const configDir = selectConfigDir();
+    const picked = pickConfigDir();
+    if (!picked) {
+      writeAccountBusy(res);
+      return;
+    }
+    const { configDir } = picked;
     logAccountAssigned(configDir);
-    reportRequestStart(configDir);
-    const startedAt = Date.now();
     const abortController = new AbortController();
     abortOnClientDisconnect(res, abortController);
+    if (!(await startAccountRequest(configDir, abortController.signal))) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const startedAt = Date.now();
     let record: ToolSessionRecord | undefined;
     try {
       const session = await startAgentToolSession({
@@ -978,6 +1003,12 @@ export async function handleChatCompletions(
   }
 
   if (body.stream) {
+    const picked = pickConfigDir();
+    if (!picked) {
+      writeAccountBusy(res);
+      return;
+    }
+    const { configDir } = picked;
     const webThreadId =
       pathname === "/api/agent/chat" && typeof body.threadId === "string"
         ? body.threadId.trim() || undefined
@@ -1024,16 +1055,34 @@ export async function handleChatCompletions(
       agentSignal = abortController.signal;
     }
 
-    const configDir = selectConfigDir();
     logAccountAssigned(configDir);
-    reportRequestStart(configDir);
-    const streamStart = Date.now();
-
     writeSseHeaders(res, truncatedHeaders);
     const stopKeepalive = startSseKeepalive(res);
     res.on("error", () => {
       /* client disconnected mid-stream */
     });
+
+    let queued = false;
+    const writeQueuePosition = (position: number) => {
+      if (webThreadId) setWebGenerationQueuePosition(webThreadId, position);
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(
+          `data: ${JSON.stringify({ object: "bridge.queue", position })}\n\n`,
+        );
+      }
+    };
+    const acquired = await startAccountRequest(configDir, agentSignal, (position) => {
+      queued = true;
+      writeQueuePosition(position);
+    });
+    if (!acquired) {
+      // Stopped while queued: abortWebGeneration already finalized the turn.
+      stopKeepalive();
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    if (queued) writeQueuePosition(0);
+    const streamStart = Date.now();
 
     const chunkWriter = createChatCompletionChunkWriter(res, {
       id,
@@ -1364,27 +1413,38 @@ export async function handleChatCompletions(
     return;
   }
 
-  const configDir = selectConfigDir();
+  const picked = pickConfigDir();
+  if (!picked) {
+    writeAccountBusy(res);
+    return;
+  }
+  const { configDir } = picked;
   logAccountAssigned(configDir);
-  reportRequestStart(configDir);
-  const syncStart = Date.now();
-
   const abortController = new AbortController();
   abortOnClientDisconnect(res, abortController);
+  if (!(await startAccountRequest(configDir, abortController.signal))) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  const syncStart = Date.now();
 
-  const out = await runAgentSync(
-    config,
-    workspaceDir,
-    effectiveChatOnly,
-    cmdArgs,
-    tempDir,
-    promptForAgent,
-    configDir,
-    abortController.signal,
-    modelCatalogName,
-  );
+  let out;
+  try {
+    out = await runAgentSync(
+      config,
+      workspaceDir,
+      effectiveChatOnly,
+      cmdArgs,
+      tempDir,
+      promptForAgent,
+      configDir,
+      abortController.signal,
+      modelCatalogName,
+    );
+  } finally {
+    reportRequestEnd(configDir);
+  }
   const syncLatency = Date.now() - syncStart;
-  reportRequestEnd(configDir);
 
   if (out.stderr && isRateLimited(out.stderr)) {
     reportRateLimit(configDir, 60000);

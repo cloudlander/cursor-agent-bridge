@@ -5,6 +5,10 @@ import {
   getClaudeOnboardSession,
   startClaudeOnboarding,
 } from "./claude-account-onboarding.js";
+import {
+  getClaudeAccountSettings,
+  updateClaudeAccountSettings,
+} from "./claude-account-settings.js";
 import type { BridgeConfig } from "./config.js";
 import { json, readBodyLimited } from "./http.js";
 import { checkMutationOrigin } from "./plugins/plugin-api.js";
@@ -58,6 +62,16 @@ export async function handleClaudeAccountApi(
       const session = getClaudeOnboardSession(id);
       if (!session) throw new ApiError(404, "no such session");
       return json(res, 200, session);
+    }
+
+    if (req.method === "GET" && pathname === "/api/claude-account/settings") {
+      const configDir = new URL(url, "http://localhost").searchParams.get("configDir");
+      return json(res, 200, getClaudeAccountSettings(config, configDir));
+    }
+
+    if (req.method === "PUT" && pathname === "/api/claude-account/settings") {
+      const body = await readJson(req);
+      return json(res, 200, await updateClaudeAccountSettings(config, body));
     }
 
     if (req.method === "POST" && pathname === "/api/claude-account") {

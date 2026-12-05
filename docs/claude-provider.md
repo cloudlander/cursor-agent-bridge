@@ -64,6 +64,8 @@ Only accounts with `verifiedAt` set join the account list. Profiles and their re
 
 Any profile can also set `HTTPS_PROXY`, `ANTHROPIC_MODEL`, `MAX_THINKING_TOKENS` and the other variables in `CLAUDE_ADVANCED_ENV`. The ACP child inherits only the bridge's spawn allowlist (`PATH`, `HOME`, temp dirs). Proxies and credentials therefore have to be in `secrets.env`.
 
+`ENABLE_TOOL_SEARCH=false` makes Claude Code load every enabled MCP tool definition up front instead of deferring them behind `ToolSearch`. Set it for an `ANTHROPIC_BASE_URL` backend that does not expand `tool_reference` results; otherwise the model sees an empty `ToolSearch` result and keeps retrying. The cost is a larger prompt on every turn.
+
 Each run gets a fresh temporary `CLAUDE_CONFIG_DIR`, seeded from `claude-home/` and deleted when the run ends. Session transcripts and `.claude.json` never reach the account directory.
 
 ### Adding an account from the dashboard
@@ -81,8 +83,16 @@ API (unauthenticated like the rest of the dashboard; the body carries credential
 | `GET` | `/api/claude-account/options` | Profiles, form fields, secret keys, runtime install state |
 | `POST` | `/api/claude-account` | `{ "profile", "secrets": { KEY: value }, "label?", "name?" }` → `202` with a session |
 | `GET` | `/api/claude-account/status?session=<id>` | Session step, status, install log tail and error. Without `session`, the running one |
+| `GET` | `/api/claude-account/settings?configDir=<dir>` | `{ name, configDir, label, profile, values, masked, verifiedAt }`: form variables, credentials only masked |
+| `PUT` | `/api/claude-account/settings` | `{ "configDir", "label?", "secrets?": { KEY: value }, "clear?": [KEY] }` → `{ settings, verified }` |
 
 Only one add runs at a time (`409` otherwise). `CLAUDE_CODE_EXECUTABLE` is not accepted by the form because it runs an arbitrary binary; set it by hand in `secrets.env`. Remove an account with **Remove** on its card.
+
+### Editing an account
+
+**Settings** on a Claude Code account row opens the add form in edit mode. The sign-in method and the account folder cannot be changed; add a new account for a different method (`profile` in the `PUT` body must match, else `400`). Credential fields start blank and show the masked saved value: blank keeps it, **Clear saved value** (`clear`) removes an optional one. A blank non-credential field removes that variable. Variables the form does not show, such as `CLAUDE_CODE_EXECUTABLE`, are kept.
+
+Changing any sign-in variable (for example the key, token, base URL or custom headers) first runs the duplicate-credential check (`409`) and sends one test message using a temporary copy of the account. If the test fails, nothing is written and the error comes back with credentials masked (`400`). On success the files are written, along with a new `fingerprint` and `verifiedAt`. A change to only the display name or the advanced variables is saved without a test message. One save per account runs at a time (`409`). `secrets.env` is read at every launch, so changes apply to the next run without a restart; runs already in progress keep the old values.
 
 ### Creating an account by hand
 

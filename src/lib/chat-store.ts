@@ -343,6 +343,35 @@ export async function listAllWebThreads(config: BridgeConfig): Promise<WebChatTh
   return threads;
 }
 
+export const INTERRUPTED_BY_RESTART = "Interrupted: the bridge restarted while generating.";
+
+/**
+ * Web generations live only in memory, so at startup every stored `streaming`
+ * assistant message is an orphan of the previous process. Returns how many were marked.
+ */
+export async function finalizeOrphanedStreams(config: BridgeConfig): Promise<number> {
+  await ensureMigrated(config);
+  let total = 0;
+  for (const id of workspaceStoreIdsSync(config)) {
+    total += await withWorkspaceStore(config, id, (store, filePath) => {
+      let changed = 0;
+      for (const thread of store.threads) {
+        for (const m of thread.messages ?? []) {
+          if (m.role !== "assistant" || !m.streaming) continue;
+          m.streaming = false;
+          m.error = true;
+          m.errorDetail = INTERRUPTED_BY_RESTART;
+          if (!m.content?.trim()) m.content = "(interrupted)";
+          changed++;
+        }
+      }
+      if (changed) writeJsonAtomic(filePath, store);
+      return changed;
+    });
+  }
+  return total;
+}
+
 export const PLACEHOLDER_CHAT_TITLE = "New chat";
 
 function truncateTitle(text: string, max = 48): string {

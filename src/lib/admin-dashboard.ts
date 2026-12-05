@@ -33,6 +33,11 @@ import {
 import { removeManagedAccount } from "./account-registry.js";
 import { isAccountDisabled, setAccountDisabled } from "./account-disabled.js";
 import {
+  getAccountConcurrencyLimit,
+  setAccountConcurrencyLimit,
+} from "./account-concurrency.js";
+import { drainAccountQueues, getAccountStats } from "./account-pool.js";
+import {
   cancelAgentLoginSession,
   consumeAgentLoginSession,
   getAgentLoginSession,
@@ -405,6 +410,7 @@ export function adminDashboardMatches(
   if (req.method === "POST" && pathname === "/api/agent-login/cancel") return true;
   if (req.method === "DELETE" && pathname === "/api/cursor-account") return true;
   if (req.method === "POST" && pathname === "/api/cursor-account/disabled") return true;
+  if (req.method === "POST" && pathname === "/api/cursor-account/concurrency") return true;
   if (req.method === "POST" && pathname === "/api/apps/deploy") return true;
   if (upstreamSyncApiMatches(req)) return true;
   if (workspaceApiMatches(req)) return true;
@@ -692,16 +698,65 @@ export function handleAdminDashboard(
     });
     return;
   }
+  if (req.method === "POST" && pathname === "/api/cursor-account/concurrency") {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      let body: { configDir?: string; limit?: unknown } = {};
+      try {
+        body = JSON.parse(raw || "{}") as typeof body;
+      } catch {
+        return json(res, 400, { error: "invalid json" });
+      }
+      const configDir = String(body.configDir ?? "").trim();
+      if (!configDir) {
+        return json(res, 400, { error: "configDir is required" });
+      }
+      const limit = body.limit;
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0) {
+        return json(res, 400, {
+          error: "limit must be a non-negative integer (0 = unlimited)",
+        });
+      }
+      const target = path.resolve(configDir);
+      const known = configDirsForAccountUsage(config.configDirs).map((d) =>
+        path.resolve(d),
+      );
+      if (!known.includes(target)) {
+        return json(res, 404, { error: "Unknown account" });
+      }
+      try {
+        setAccountConcurrencyLimit(target, limit);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return json(res, 500, { error: msg });
+      }
+      drainAccountQueues();
+      json(res, 200, { ok: true, concurrencyLimit: limit });
+    });
+    return;
+  }
   if (req.method === "GET" && pathname === "/api/cursor-account") {
     const withDisabled = (
       snapshot: CursorAccountDashboardSnapshot,
-    ): CursorAccountDashboardSnapshot => ({
-      ...snapshot,
-      accounts: snapshot.accounts.map((a) => ({
-        ...a,
-        disabled: isAccountDisabled(a.configDir),
-      })),
-    });
+    ): CursorAccountDashboardSnapshot => {
+      const stats = new Map(
+        getAccountStats().map((st) => [path.resolve(st.configDir), st]),
+      );
+      return {
+        ...snapshot,
+        accounts: snapshot.accounts.map((a) => {
+          const st = a.configDir ? stats.get(path.resolve(a.configDir)) : undefined;
+          return {
+            ...a,
+            disabled: isAccountDisabled(a.configDir),
+            concurrencyLimit: getAccountConcurrencyLimit(a.configDir),
+            activeRequests: st?.activeRequests ?? 0,
+            queuedRequests: st?.queued ?? 0,
+          };
+        }),
+      };
+    };
     const cacheKey = config.configDirs.join("\0");
     const now = Date.now();
     if (

@@ -1,4 +1,10 @@
-import { listAccountConfigDirs } from "./account-pool.js";
+import type * as http from "node:http";
+import {
+  getNextAccountConfigDir,
+  isProviderBusy,
+  listAccountConfigDirs,
+} from "./account-pool.js";
+import { json } from "./http.js";
 import type { ModelResolutionDecision } from "./model-map.js";
 import type { AgentProviderId } from "./providers/types.js";
 
@@ -61,4 +67,35 @@ export function claudeModelRejection(
     code: "model_not_found",
     message: `Claude Code has no model "${route.model}"; list ids with GET /v1/models (claude/<id>)`,
   };
+}
+
+const ACCOUNT_BUSY_RETRY_AFTER_SEC = 5;
+
+/**
+ * Rotate to an account of `provider`. `undefined` means every enabled account
+ * is at its concurrency limit; `{ configDir: undefined }` means no pool (the
+ * CLI default login is used).
+ */
+export function pickV1Account(
+  provider: AgentProviderId,
+): { configDir: string | undefined } | undefined {
+  const configDir = getNextAccountConfigDir(provider);
+  if (!configDir && isProviderBusy(provider)) return undefined;
+  return { configDir };
+}
+
+export function writeAccountBusy(res: http.ServerResponse): void {
+  json(
+    res,
+    429,
+    {
+      error: {
+        message:
+          "All accounts are at their concurrency limit; retry after a running request finishes",
+        code: "account_busy",
+        type: "rate_limit_error",
+      },
+    },
+    { "Retry-After": String(ACCOUNT_BUSY_RETRY_AFTER_SEC) },
+  );
 }

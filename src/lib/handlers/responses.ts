@@ -4,7 +4,6 @@ import * as http from "node:http";
 import { buildAgentFixedArgs } from "../agent-cmd-args.js";
 import {
   getAccountStats,
-  getNextAccountConfigDir,
   reportRateLimit,
   reportRequestEnd,
   reportRequestError,
@@ -52,7 +51,12 @@ import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveClaudeModel } from "../claude-model.js";
 import { getProvider, providerForConfigDir } from "../providers/registry.js";
 import { UnsupportedModeError } from "../providers/types.js";
-import { claudeModelRejection, routeV1Model } from "../v1-model-route.js";
+import {
+  claudeModelRejection,
+  pickV1Account,
+  routeV1Model,
+  writeAccountBusy,
+} from "../v1-model-route.js";
 import { resolveRequestMode } from "../resolve-mode.js";
 import { sanitizeMessages } from "../sanitize.js";
 import { resolveAgentWorkspace } from "../workspaces.js";
@@ -847,8 +851,14 @@ export async function handleResponses(
     ? { "X-Cursor-Proxy-Prompt-Truncated": "true" }
     : undefined;
 
+  const picked = pickV1Account(claudeRoute ? "claude" : "cursor");
+  if (!picked) {
+    writeAccountBusy(res);
+    return;
+  }
+  const { configDir } = picked;
+
   if (structuredToolStart) {
-    const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
     const startedAt = Date.now();
@@ -952,7 +962,6 @@ export async function handleResponses(
   }
 
   if (body.stream) {
-    const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
     const streamStart = Date.now();
@@ -1202,7 +1211,6 @@ export async function handleResponses(
     return;
   }
 
-  const configDir = getNextAccountConfigDir(claudeRoute ? "claude" : "cursor");
   logAccountAssigned(configDir);
   reportRequestStart(configDir);
   const syncStart = Date.now();
@@ -1210,19 +1218,23 @@ export async function handleResponses(
   const abortController = new AbortController();
   abortOnClientDisconnect(res, abortController);
 
-  const out = await runAgentSync(
-    config,
-    workspaceDir,
-    effectiveChatOnly,
-    cmdArgs,
-    tempDir,
-    promptForAgent,
-    configDir,
-    abortController.signal,
-    modelCatalogName,
-  );
+  let out;
+  try {
+    out = await runAgentSync(
+      config,
+      workspaceDir,
+      effectiveChatOnly,
+      cmdArgs,
+      tempDir,
+      promptForAgent,
+      configDir,
+      abortController.signal,
+      modelCatalogName,
+    );
+  } finally {
+    reportRequestEnd(configDir);
+  }
   const syncLatency = Date.now() - syncStart;
-  reportRequestEnd(configDir);
 
   if (out.stderr && isRateLimited(out.stderr)) {
     reportRateLimit(configDir, 60000);

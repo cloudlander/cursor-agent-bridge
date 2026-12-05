@@ -7,6 +7,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import type { BridgeConfig } from "./config.js";
 import {
   classifyWorkspaceFile,
+  contentDispositionAttachment,
   handleWorkspaceFile,
   isAllowedWorkspaceFile,
   resolveWorkspaceFilePath,
@@ -261,5 +262,40 @@ describe("workspace-file", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("downloads files with non-ASCII names without crashing", async () => {
+    const wsDir = path.join(tmpDir, "workspaces", "ws_9f4eadce433e5277");
+    fs.mkdirSync(wsDir, { recursive: true });
+    const name = 'Cloudera_support_报告（V2）_"CORS403".md';
+    const doc = path.join(wsDir, name);
+    fs.writeFileSync(doc, "# report");
+
+    const server = http.createServer((req, res) => handleWorkspaceFile(req, res, config));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const url = `http://127.0.0.1:${port}${workspaceFileB64Url(doc, true)}`;
+    try {
+      const res = await fetch(url);
+      expect(res.status).toBe(200);
+      const cd = res.headers.get("content-disposition")!;
+      expect(cd).toContain('filename="Cloudera_support____V2___CORS403_.md"');
+      expect(cd).toContain(
+        "filename*=UTF-8''Cloudera_support_%E6%8A%A5%E5%91%8A%EF%BC%88V2%EF%BC%89_%22CORS403%22.md",
+      );
+      expect(await res.text()).toBe("# report");
+      expect((await fetch(url)).status).toBe(200);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("encodes attachment filenames per RFC 6266", () => {
+    expect(contentDispositionAttachment("a b(1).txt")).toBe(
+      `attachment; filename="a b(1).txt"; filename*=UTF-8''a%20b%281%29.txt`,
+    );
+    expect(contentDispositionAttachment("报告.md")).toBe(
+      `attachment; filename="__.md"; filename*=UTF-8''%E6%8A%A5%E5%91%8A.md`,
+    );
   });
 });

@@ -532,6 +532,14 @@
           onclick: () => void removeCursorAccount(acc),
         }, 'Remove')
         : null;
+      const settingsBtn = acc.provider === 'claude' && acc.configDir
+        ? el('button', {
+          type: 'button',
+          class: 'btn small',
+          title: 'Edit this Claude Code account',
+          onclick: () => void openClaudeSettingsDialog(acc),
+        }, 'Settings')
+        : null;
       const canToggleDisabled = acc.configDir && acc.name !== '(none)';
       const disabledToggle = canToggleDisabled
         ? el('label', {
@@ -547,11 +555,28 @@
         'Disabled')
         : null;
       if (acc.disabled) headBits.push('(disabled)');
+      const limit = Number(acc.concurrencyLimit) || 0;
+      const concurrencyInput = canToggleDisabled
+        ? el('label', {
+          class: 'muted-text',
+          style: 'display: inline-flex; align-items: center; gap: 4px; font-size: 12px;',
+          title: 'Max concurrent API/web requests on this account (0 = unlimited). When full, API requests skip it (429 if every account is full) and web chat waits in a queue.',
+        },
+        `Running ${acc.activeRequests || 0}${limit ? `/${limit}` : ''}${acc.queuedRequests ? ` · ${acc.queuedRequests} queued` : ''} · Max`,
+        el('input', {
+          type: 'number',
+          min: '0',
+          step: '1',
+          value: String(limit),
+          style: 'width: 56px;',
+          onchange: (e) => void setCursorAccountConcurrency(acc, e.target.value, e.target),
+        }))
+        : null;
       const head = el('div', {
         style: 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 6px;',
       },
         el('div', { style: 'font-weight: 600;' }, headBits.join(' · ')),
-        el('div', { style: 'display: flex; align-items: center; gap: 10px;' }, disabledToggle, removeBtn),
+        el('div', { style: 'display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end;' }, concurrencyInput, disabledToggle, settingsBtn, removeBtn),
       );
 
       if (acc.error) {
@@ -850,6 +875,34 @@
     await refreshCursorAccount();
   }
 
+  async function setCursorAccountConcurrency(acc, rawValue, input) {
+    const limit = Number(rawValue);
+    if (!Number.isInteger(limit) || limit < 0) {
+      toast('Max concurrent must be a whole number (0 = unlimited)', 'err');
+      if (input) input.value = String(Number(acc.concurrencyLimit) || 0);
+      return;
+    }
+    try {
+      const r = await fetch(
+        typeof bridgePath === 'function' ? bridgePath('/api/cursor-account/concurrency') : '/api/cursor-account/concurrency',
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ configDir: acc.configDir, limit }),
+        },
+      );
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(data.error || `${r.status} ${r.statusText}`);
+      }
+      toast(limit ? `Max concurrent set to ${limit}` : 'Concurrency unlimited', 'ok');
+    } catch (e) {
+      if (input) input.value = String(Number(acc.concurrencyLimit) || 0);
+      toast(`Update failed: ${e.message}`, 'err');
+    }
+    await refreshCursorAccount();
+  }
+
   async function removeCursorAccount(acc) {
     const label = acc.email || acc.displayName || acc.name || 'this account';
     const msg = `Remove ${label}? Local login data under this bridge will be deleted.`;
@@ -1093,6 +1146,9 @@
     pollTimer: null,
     onSuccess: null,
     lastSession: null,
+    /** Settings of the account being edited; null while adding one. */
+    edit: null,
+    addNote: null,
   };
 
   async function claudeApi(url, opts) {
@@ -1125,11 +1181,30 @@
       });
     control.value = claude.values[key] || '';
     control.addEventListener('input', () => { claude.values[key] = control.value; });
+    const edit = claude.edit;
+    const masked = edit && secret ? edit.masked[key] : '';
+    if (masked) control.placeholder = `Leave blank to keep (${masked})`;
+    const clearBox = masked && !required
+      ? el('label', {
+        class: 'muted-text claude-hint',
+        style: 'display: inline-flex; align-items: center; gap: 4px; cursor: pointer;',
+      },
+      el('input', {
+        type: 'checkbox',
+        onchange: (e) => {
+          if (e.target.checked) edit.clear.add(key);
+          else edit.clear.delete(key);
+          control.disabled = e.target.checked;
+        },
+      }),
+      'Clear saved value')
+      : null;
     return el('div', { class: 'claude-field' },
       el('label', { for: id },
         (CLAUDE_FIELD_LABELS[key] || key) + (required ? ' *' : ''),
         el('span', { class: 'mono' }, key)),
       control,
+      clearBox,
     );
   }
 
@@ -1144,16 +1219,30 @@
 
   function renderClaudeForm() {
     const o = claude.options;
+    const edit = claude.edit;
     const select = $('claude-profile');
-    select.replaceChildren(...o.profiles.map(p => el('option', { value: p.id }, p.label)));
-    if (!claude.values.__profile) claude.values.__profile = o.profiles[0].id;
+    const profiles = edit ? o.profiles.filter(p => p.id === edit.profile) : o.profiles;
+    select.replaceChildren(...profiles.map(p => el('option', { value: p.id }, p.label)));
+    select.disabled = Boolean(edit);
+    if (!claude.values.__profile) claude.values.__profile = profiles[0].id;
     select.value = claude.values.__profile;
     $('claude-advanced-fields').replaceChildren(...o.advanced.map(k => claudeField(k, false)));
+    $('claude-account-form').querySelector('.claude-advanced').open =
+      Boolean(edit) && o.advanced.some(k => edit.values[k] || edit.masked[k]);
     renderClaudeFields();
     $('claude-name').placeholder = o.suggestedName;
+    $('claude-name').readOnly = Boolean(edit);
+    $('claude-name-hint').classList.toggle('hidden', Boolean(edit));
+    $('claude-runtime-note').classList.toggle('hidden', Boolean(edit));
     $('claude-runtime-note').textContent = o.runtime.installed
       ? `Claude Code runtime ${o.runtime.version} is already installed.`
       : `First use downloads the Claude Code runtime ${o.runtime.version} (about 470 MB) into ~/.cursor-api-proxy/runtimes/claude/. This takes a minute or two.`;
+    $('claude-dialog-title').textContent = edit ? `Claude Code account settings · ${edit.name}` : 'Add Claude Code account';
+    $('claude-submit').textContent = edit ? 'Save' : 'Add account';
+    if (claude.addNote == null) claude.addNote = $('claude-verify-note').textContent;
+    $('claude-verify-note').textContent = edit
+      ? 'The sign-in method cannot be changed. Leave a credential blank to keep the saved value. Changing a sign-in setting sends one short test message to Claude first, and nothing is saved if it fails. Changes apply to the next run.'
+      : claude.addNote;
   }
 
   function showClaudeView(view) {
@@ -1232,6 +1321,12 @@
 
   async function openClaudeAccountDialog(onSuccess) {
     claude.onSuccess = onSuccess || null;
+    if (claude.edit) {
+      claude.edit = null;
+      claude.values = {};
+      $('claude-label').value = '';
+      $('claude-name').value = '';
+    }
     $('claude-form-error').textContent = '';
     try {
       claude.options = await claudeApi('/api/claude-account/options');
@@ -1260,8 +1355,88 @@
     $('claude-account-dialog').close();
   }
 
+  async function openClaudeSettingsDialog(acc) {
+    let settings;
+    try {
+      [claude.options, settings] = await Promise.all([
+        claudeApi('/api/claude-account/options'),
+        claudeApi(`/api/claude-account/settings?configDir=${encodeURIComponent(acc.configDir)}`),
+      ]);
+    } catch (e) {
+      toast(`Could not load account settings: ${e.message}`, 'err');
+      return;
+    }
+    stopClaudePoll();
+    claude.onSuccess = null;
+    claude.edit = { ...settings, clear: new Set() };
+    claude.values = { ...settings.values, __profile: settings.profile };
+    $('claude-label').value = settings.label;
+    $('claude-name').value = settings.name;
+    $('claude-form-error').textContent = '';
+    renderClaudeForm();
+    showClaudeView('form');
+    $('claude-account-dialog').showModal();
+  }
+
+  async function submitClaudeSettings() {
+    const edit = claude.edit;
+    const profile = claudeProfile();
+    const signInKeys = new Set([...profile.required, ...profile.optional]);
+    const secrets = {};
+    let verify = false;
+    for (const key of [...signInKeys, ...claude.options.advanced]) {
+      const value = (claude.values[key] || '').trim();
+      if (claude.options.secretKeys.includes(key)) {
+        if (!value) continue;
+        secrets[key] = value;
+        if (signInKeys.has(key)) verify = true;
+      } else {
+        secrets[key] = value;
+        if (signInKeys.has(key) && value !== (edit.values[key] || '')) verify = true;
+      }
+    }
+    const clear = [...edit.clear];
+    if (clear.some(k => signInKeys.has(k))) verify = true;
+    const missing = profile.required.find(k => !secrets[k] && !edit.masked[k]);
+    if (missing) {
+      $('claude-form-error').textContent = `${CLAUDE_FIELD_LABELS[missing] || missing} is required`;
+      return;
+    }
+    $('claude-form-error').textContent = '';
+    const submit = $('claude-submit');
+    submit.disabled = true;
+    submit.textContent = verify ? 'Verifying…' : 'Saving…';
+    try {
+      const result = await claudeApi('/api/claude-account/settings', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          configDir: edit.configDir,
+          label: $('claude-label').value.trim() || undefined,
+          secrets,
+          clear,
+        }),
+      });
+      toast(
+        result.verified
+          ? `Saved "${edit.name}"; the new credentials work. Applies to the next run.`
+          : `Saved "${edit.name}". Applies to the next run.`,
+        'ok',
+        5000,
+      );
+      closeClaudeAccountDialog();
+      refreshCursorAccount();
+    } catch (e) {
+      $('claude-form-error').textContent = e.message;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = 'Save';
+    }
+  }
+
   async function submitClaudeAccount(event) {
     event.preventDefault();
+    if (claude.edit) return submitClaudeSettings();
     const profile = claudeProfile();
     const keys = [...profile.required, ...profile.optional, ...claude.options.advanced];
     const secrets = {};

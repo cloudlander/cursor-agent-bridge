@@ -358,6 +358,16 @@ function parseByteRange(
   return { start, end };
 }
 
+/** RFC 6266 attachment header: ASCII fallback plus UTF-8 `filename*` (Node rejects non-ASCII header values). */
+export function contentDispositionAttachment(name: string): string {
+  const fallback = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
+  const encoded = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
 function serveFile(
   res: http.ServerResponse,
   filePath: string,
@@ -366,50 +376,72 @@ function serveFile(
   forceInline = false,
   rangeHeader?: string,
 ): void {
+  fs.stat(filePath, (err, stat) => {
+    try {
+      writeFileResponse(res, filePath, mode, forceDownload, forceInline, rangeHeader, err, stat);
+    } catch (e) {
+      console.error(`[workspace-file] failed to serve ${filePath}:`, e);
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("internal error\n");
+      } else {
+        res.destroy();
+      }
+    }
+  });
+}
+
+function writeFileResponse(
+  res: http.ServerResponse,
+  filePath: string,
+  mode: WorkspaceFileServeMode,
+  forceDownload: boolean,
+  forceInline: boolean,
+  rangeHeader: string | undefined,
+  err: NodeJS.ErrnoException | null,
+  stat: fs.Stats,
+): void {
   const ext = path.extname(filePath).toLowerCase();
   const mime = mimeForPath(filePath);
   const inlineOk =
     forceInline && mode === "download" && (ext === ".pdf" || MEDIA_EXTENSIONS.has(ext));
   const asDownload = forceDownload || (mode === "download" && !inlineOk);
-  fs.stat(filePath, (err, stat) => {
-    if (err || !stat.isFile()) {
-      res.writeHead(404, { "content-type": "text/plain" });
-      res.end("not found\n");
+  if (err || !stat.isFile()) {
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("not found\n");
+    return;
+  }
+  const headers: http.OutgoingHttpHeaders = {
+    "content-type": mime,
+    "content-length": stat.size,
+    "cache-control": "public, max-age=3600",
+    "x-content-type-options": "nosniff",
+  };
+  if (asDownload) {
+    headers["content-disposition"] = contentDispositionAttachment(path.basename(filePath));
+  } else if (inlineOk || (!IMAGE_EXTENSIONS.has(ext) && mode !== "inline-image")) {
+    headers["content-disposition"] = "inline";
+  }
+  let range: { start: number; end: number } | null = null;
+  if (!asDownload && MEDIA_EXTENSIONS.has(ext)) {
+    headers["accept-ranges"] = "bytes";
+    const parsed = parseByteRange(rangeHeader, stat.size);
+    if (parsed === "invalid") {
+      res.writeHead(416, { "content-range": `bytes */${stat.size}` });
+      res.end();
       return;
     }
-    const headers: http.OutgoingHttpHeaders = {
-      "content-type": mime,
-      "content-length": stat.size,
-      "cache-control": "public, max-age=3600",
-      "x-content-type-options": "nosniff",
-    };
-    if (asDownload) {
-      const name = path.basename(filePath);
-      headers["content-disposition"] = `attachment; filename="${name.replace(/"/g, "")}"`;
-    } else if (inlineOk || (!IMAGE_EXTENSIONS.has(ext) && mode !== "inline-image")) {
-      headers["content-disposition"] = "inline";
-    }
-    let range: { start: number; end: number } | null = null;
-    if (!asDownload && MEDIA_EXTENSIONS.has(ext)) {
-      headers["accept-ranges"] = "bytes";
-      const parsed = parseByteRange(rangeHeader, stat.size);
-      if (parsed === "invalid") {
-        res.writeHead(416, { "content-range": `bytes */${stat.size}` });
-        res.end();
-        return;
-      }
-      range = parsed;
-    }
-    if (range) {
-      headers["content-range"] = `bytes ${range.start}-${range.end}/${stat.size}`;
-      headers["content-length"] = range.end - range.start + 1;
-      res.writeHead(206, headers);
-      fs.createReadStream(filePath, { start: range.start, end: range.end }).pipe(res);
-      return;
-    }
-    res.writeHead(200, headers);
-    fs.createReadStream(filePath).pipe(res);
-  });
+    range = parsed;
+  }
+  if (range) {
+    headers["content-range"] = `bytes ${range.start}-${range.end}/${stat.size}`;
+    headers["content-length"] = range.end - range.start + 1;
+    res.writeHead(206, headers);
+    fs.createReadStream(filePath, { start: range.start, end: range.end }).pipe(res);
+    return;
+  }
+  res.writeHead(200, headers);
+  fs.createReadStream(filePath).pipe(res);
 }
 
 export function handleWorkspaceFile(

@@ -43,6 +43,11 @@ export type CursorAccountDashboardEntry = {
   authenticated: boolean;
   /** Set by the dashboard API: skipped by the pool and the web chat switcher. */
   disabled?: boolean;
+  /** Set by the dashboard API: max concurrent requests (0 = unlimited). */
+  concurrencyLimit?: number;
+  activeRequests?: number;
+  /** Web chat requests waiting for a slot on this account. */
+  queuedRequests?: number;
   tokenAvailable: boolean;
   planDescription?: string;
   subscription?: {

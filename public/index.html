@@ -192,7 +192,7 @@
 
   <dialog id="claude-account-dialog" class="oauth-dialog claude-dialog">
     <div class="card-head" style="border-radius: 10px 10px 0 0;">
-      <span>Add Claude Code account</span>
+      <span id="claude-dialog-title">Add Claude Code account</span>
       <button type="button" class="btn small" id="claude-account-close">Close</button>
     </div>
     <div class="card-body">
@@ -214,10 +214,10 @@
         <div class="claude-field">
           <label for="claude-name">Account folder</label>
           <input type="text" id="claude-name" maxlength="64" class="mono">
-          <p class="muted-text claude-hint">Letters, numbers, dots and dashes. Created under <span class="mono">~/.cursor-api-proxy/accounts/</span>.</p>
+          <p class="muted-text claude-hint" id="claude-name-hint">Letters, numbers, dots and dashes. Created under <span class="mono">~/.cursor-api-proxy/accounts/</span>.</p>
         </div>
         <p class="muted-text claude-hint" id="claude-runtime-note"></p>
-        <p class="muted-text claude-hint">
+        <p class="muted-text claude-hint" id="claude-verify-note">
           Adding the account sends one short test message to Claude to check the credentials. Credentials are stored in the account folder (mode 0600) and are never shown again in full.
         </p>
         <p id="claude-form-error" class="claude-error"></p>

@@ -19,6 +19,8 @@ export type GenerationSnapshot = {
   status: GenerationStatus;
   error?: string;
   contextWindowUsage?: ContextWindowUsage;
+  /** Position in the account's concurrency queue while waiting for a slot. */
+  queuePosition?: number;
   startedAt: number;
   updatedAt: number;
 };
@@ -33,10 +35,13 @@ export type GenerationStreamEvent =
       status: GenerationStatus;
       error?: string;
       contextWindowUsage?: ContextWindowUsage;
+      queuePosition?: number;
       startedAt?: number;
     }
   | { type: "delta"; content?: string; reasoning?: string }
   | { type: "context_usage"; usage: ContextWindowUsage }
+  /** `position` 0 means the request left the queue and is running. */
+  | { type: "queue"; position: number }
   | {
       type: "done";
       error?: string;
@@ -54,6 +59,7 @@ type ActiveGeneration = {
   status: GenerationStatus;
   error?: string;
   contextWindowUsage?: ContextWindowUsage;
+  queuePosition?: number;
   startedAt: number;
   updatedAt: number;
   runInfo?: string;
@@ -121,6 +127,7 @@ function snapshotEvent(gen: ActiveGeneration): GenerationStreamEvent {
     status: gen.status,
     error: gen.error,
     contextWindowUsage: gen.contextWindowUsage,
+    ...(gen.queuePosition ? { queuePosition: gen.queuePosition } : {}),
     startedAt: gen.startedAt,
   };
 }
@@ -134,6 +141,7 @@ function snapshotOf(gen: ActiveGeneration): GenerationSnapshot {
     status: gen.status,
     error: gen.error,
     contextWindowUsage: gen.contextWindowUsage,
+    ...(gen.queuePosition ? { queuePosition: gen.queuePosition } : {}),
     startedAt: gen.startedAt,
     updatedAt: gen.updatedAt,
   };
@@ -277,6 +285,16 @@ export function appendWebGenerationContextUsage(
   gen.updatedAt = Date.now();
   notify(gen, { type: "context_usage", usage });
   scheduleUsagePersist(gen);
+}
+
+export function setWebGenerationQueuePosition(
+  threadId: string,
+  position: number,
+): void {
+  const gen = active.get(threadId);
+  if (!gen || gen.status !== "running") return;
+  gen.queuePosition = position > 0 ? position : undefined;
+  notify(gen, { type: "queue", position: Math.max(0, position) });
 }
 
 export function appendWebGenerationDelta(

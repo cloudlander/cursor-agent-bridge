@@ -107,4 +107,33 @@ describe("/api/claude-account", () => {
     const res = await fetch(`${base}/api/claude-account/status?session=nope`);
     expect(res.status).toBe(404);
   });
+
+  it("serves and saves account settings", async () => {
+    const res = await post({
+      profile: "direct",
+      name: "edit-me",
+      secrets: { ANTHROPIC_API_KEY: "sk-ant-api-test-1234567890" },
+    });
+    const { configDir } = (await res.json()) as { configDir: string };
+    await vi.waitFor(async () => {
+      const r = await fetch(`${base}/api/claude-account/settings?configDir=${encodeURIComponent(configDir)}`);
+      expect(r.status).toBe(200);
+    });
+
+    const put = (body: unknown, headers: Record<string, string> = {}) =>
+      fetch(`${base}/api/claude-account/settings`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+    const saved = await put({ configDir, label: "Renamed", secrets: { ENABLE_TOOL_SEARCH: "false" } });
+    expect(saved.status).toBe(200);
+    const body = (await saved.json()) as { verified: boolean; settings: Record<string, unknown> };
+    expect(body.verified).toBe(false);
+    expect(body.settings).toMatchObject({ label: "Renamed", values: { ENABLE_TOOL_SEARCH: "false" } });
+    expect(JSON.stringify(body)).not.toContain("sk-ant-api-test");
+
+    expect((await put({ configDir, label: "x" }, { origin: "http://evil.example" })).status).toBe(403);
+    expect((await put({ configDir: "/nope", label: "x" })).status).toBe(404);
+  });
 });

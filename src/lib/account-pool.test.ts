@@ -1,7 +1,14 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
+import { setAccountConcurrencyLimit } from "./account-concurrency.js";
 import {
   AccountPool,
+  acquireAccountSlot,
+  getAccountStats,
   initAccountPool,
+  isProviderBusy,
   getNextAccountConfigDir,
   reportRequestStart,
   reportRequestEnd,
@@ -205,12 +212,155 @@ describe("Global account pool functions", () => {
     expect(getNextAccountConfigDir()).toBe("/g1");
   });
 
-  it("reinitializing pool resets all state", () => {
+  it("reinitializing pool drops removed accounts", () => {
     initAccountPool(["/old1", "/old2"]);
     expect(getNextAccountConfigDir()).toBe("/old1");
     // Re-init with new dirs
     initAccountPool(["/new1"]);
     expect(getNextAccountConfigDir()).toBe("/new1");
     expect(getNextAccountConfigDir()).toBe("/new1");
+  });
+});
+
+describe("Account concurrency limits", () => {
+  let home: string;
+  let prevHome: string | undefined;
+
+  beforeEach(() => {
+    prevHome = process.env.HOME;
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "pool-conc-"));
+    process.env.HOME = home;
+  });
+
+  afterEach(() => {
+    initAccountPool([]);
+    process.env.HOME = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  it("skips accounts at their limit and reports busy when all are full", () => {
+    setAccountConcurrencyLimit("/c1", 1);
+    setAccountConcurrencyLimit("/c2", 2);
+    const pool = new AccountPool(["/c1", "/c2"]);
+    pool.reportRequestStart("/c1");
+    expect(pool.getNextConfigDir()).toBe("/c2");
+    pool.reportRequestStart("/c2");
+    expect(pool.getNextConfigDir()).toBe("/c2");
+    pool.reportRequestStart("/c2");
+    expect(pool.getNextConfigDir()).toBeUndefined();
+    expect(pool.isProviderBusy()).toBe(true);
+    pool.reportRequestEnd("/c1");
+    expect(pool.isProviderBusy()).toBe(false);
+    expect(pool.getNextConfigDir()).toBe("/c1");
+  });
+
+  it("treats a missing or 0 limit as unlimited", () => {
+    setAccountConcurrencyLimit("/u1", 0);
+    const pool = new AccountPool(["/u1"]);
+    for (let i = 0; i < 5; i++) pool.reportRequestStart("/u1");
+    expect(pool.getNextConfigDir()).toBe("/u1");
+    expect(pool.isAccountFull("/u1")).toBe(false);
+  });
+
+  it("is not busy when the pool has no accounts", () => {
+    const pool = new AccountPool([]);
+    expect(pool.isProviderBusy()).toBe(false);
+  });
+
+  it("queues web requests FIFO and hands over the slot on release", async () => {
+    setAccountConcurrencyLimit("/q1", 1);
+    const pool = new AccountPool(["/q1"]);
+    expect(await pool.acquireSlot("/q1")).toBe(true);
+    const order: string[] = [];
+    const positions: number[] = [];
+    const a = pool.acquireSlot("/q1", undefined, (p) => positions.push(p)).then((ok) => {
+      order.push(`a:${ok}`);
+    });
+    const b = pool.acquireSlot("/q1").then((ok) => order.push(`b:${ok}`));
+    expect(pool.getStats()[0]).toMatchObject({ activeRequests: 1, queued: 2, concurrencyLimit: 1 });
+    expect(positions).toEqual([1]);
+
+    pool.reportRequestEnd("/q1");
+    await a;
+    expect(order).toEqual(["a:true"]);
+    expect(pool.getStats()[0]).toMatchObject({ activeRequests: 1, queued: 1 });
+
+    pool.reportRequestEnd("/q1");
+    await b;
+    expect(order).toEqual(["a:true", "b:true"]);
+    expect(pool.getStats()[0]).toMatchObject({ activeRequests: 1, queued: 0 });
+  });
+
+  it("removes an aborted waiter and updates positions", async () => {
+    setAccountConcurrencyLimit("/q2", 1);
+    const pool = new AccountPool(["/q2"]);
+    await pool.acquireSlot("/q2");
+    const ac = new AbortController();
+    const first = pool.acquireSlot("/q2", ac.signal);
+    const positions: number[] = [];
+    const second = pool.acquireSlot("/q2", undefined, (p) => positions.push(p));
+    expect(positions).toEqual([2]);
+    ac.abort();
+    expect(await first).toBe(false);
+    expect(positions).toEqual([2, 1]);
+    expect(pool.getStats()[0].queued).toBe(1);
+    pool.reportRequestEnd("/q2");
+    expect(await second).toBe(true);
+    expect(pool.getStats()[0].activeRequests).toBe(1);
+  });
+
+  it("returns false at once when the signal is already aborted", async () => {
+    setAccountConcurrencyLimit("/q3", 1);
+    const pool = new AccountPool(["/q3"]);
+    await pool.acquireSlot("/q3");
+    const ac = new AbortController();
+    ac.abort();
+    expect(await pool.acquireSlot("/q3", ac.signal)).toBe(false);
+    expect(pool.getStats()[0].queued).toBe(0);
+  });
+
+  it("never exceeds the limit with many concurrent acquires", async () => {
+    setAccountConcurrencyLimit("/q4", 2);
+    const pool = new AccountPool(["/q4"]);
+    const results = Array.from({ length: 6 }, () => pool.acquireSlot("/q4"));
+    await Promise.resolve();
+    expect(pool.getStats()[0]).toMatchObject({ activeRequests: 2, queued: 4 });
+    for (let i = 0; i < 4; i++) {
+      pool.reportRequestEnd("/q4");
+      expect(pool.getStats()[0].activeRequests).toBe(2);
+    }
+    expect(await Promise.all(results)).toEqual(Array(6).fill(true));
+  });
+
+  it("grants queued requests when the limit is raised", async () => {
+    setAccountConcurrencyLimit("/q5", 1);
+    const pool = new AccountPool(["/q5"]);
+    await pool.acquireSlot("/q5");
+    const waiting = pool.acquireSlot("/q5");
+    setAccountConcurrencyLimit("/q5", 2);
+    pool.drainQueues();
+    expect(await waiting).toBe(true);
+    expect(pool.getStats()[0].activeRequests).toBe(2);
+  });
+
+  it("keeps counts and queued requests when the global pool is rebuilt", async () => {
+    setAccountConcurrencyLimit("/r1", 1);
+    initAccountPool(["/r1"]);
+    expect(await acquireAccountSlot("/r1")).toBe(true);
+    const waiting = acquireAccountSlot("/r1");
+    initAccountPool(["/r1", "/r2"]);
+    expect(getAccountStats()[0]).toMatchObject({ activeRequests: 1, queued: 1 });
+    expect(isProviderBusy()).toBe(false);
+    reportRequestEnd("/r1");
+    expect(await waiting).toBe(true);
+  });
+
+  it("releases queued requests of a removed account", async () => {
+    setAccountConcurrencyLimit("/r3", 1);
+    initAccountPool(["/r3"]);
+    await acquireAccountSlot("/r3");
+    const waiting = acquireAccountSlot("/r3");
+    initAccountPool(["/r4"]);
+    expect(await waiting).toBe(true);
   });
 });

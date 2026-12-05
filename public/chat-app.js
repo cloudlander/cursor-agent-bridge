@@ -81,6 +81,7 @@
   const SIDEBAR_WIDTH_MAX = 520;
   const SIDEBAR_WIDTH_DEFAULT = 280;
   const MIGRATED_KEY = 'cursor-bridge-chat-migrated';
+  const INTERRUPTED_DETAIL = 'Interrupted — the generation stopped before it finished.';
   const FOLDS_KEY = 'cursor-bridge-chat-folds';
   const CURRENT_WS_KEY = 'cursor-bridge-chat-workspace';
   const SHOW_ARCHIVED_KEY = 'cursor-bridge-chat-show-archived';
@@ -1090,10 +1091,25 @@
       for (const m of t.messages || []) {
         if (m.streaming) {
           m.streaming = false;
+          delete m.queuePosition;
+          m.error = true;
+          m.errorDetail = INTERRUPTED_DETAIL;
           if (!m.content) m.content = '(interrupted)';
         }
       }
     }
+  }
+
+  /**
+   * Stored `streaming` messages that no live generation backs (any workspace, any load time).
+   * Returns the thread's running generation when one exists but this page has no stream for it.
+   */
+  async function finalizeOrphanedStreams(thread) {
+    if (state.streams.has(thread.id) || !(thread.messages || []).some(m => m.streaming)) return null;
+    const active = await fetchActiveGenerations();
+    for (const gen of active) noteGenerationWorkspace(gen);
+    finalizeInterruptedMessages([thread], new Set(active.map(g => g.threadId)));
+    return active.find(g => g.threadId === thread.id && g.status === 'running') ?? null;
   }
 
   /** Reconnect races can mark a successful reply with errorDetail "not_found". */
@@ -1366,6 +1382,13 @@
       if (!msg.content?.trim()) msg.content = gen.error || 'Generation failed';
     }
     if (gen.contextWindowUsage) applyContextUsageToThread(thread, gen.contextWindowUsage);
+    setQueuePosition(msg, gen.queuePosition);
+  }
+
+  /** Web chat waits in the account's concurrency queue; 0/undefined = running. */
+  function setQueuePosition(msg, position) {
+    if (position > 0) msg.queuePosition = position;
+    else delete msg.queuePosition;
   }
 
   function markThreadDirty(id) {
@@ -1549,10 +1572,24 @@
         contextWindowUsage: session.contextWindowUsage,
       };
 
+      const runningGen = thread.readOnly ? null : await finalizeOrphanedStreams(thread);
       const idx = state.threads.findIndex(t => t.id === id);
-      if (idx >= 0) state.threads[idx] = thread;
-      else state.threads.push(thread);
-      rehydrateThreadAttachments(thread);
+      const existing = idx >= 0 ? state.threads[idx] : null;
+      if (existing && state.streams.has(id)) {
+        // runGenerationStream holds the existing thread and its last message; keep both objects.
+        const live = existing.messages[existing.messages.length - 1];
+        if (live?.role === 'assistant' && live.streaming) {
+          if (messages[messages.length - 1]?.role === 'assistant') messages[messages.length - 1] = live;
+          else messages.push(live);
+        }
+        Object.assign(existing, thread);
+        rehydrateThreadAttachments(existing);
+      } else {
+        if (existing) state.threads[idx] = thread;
+        else state.threads.push(thread);
+        rehydrateThreadAttachments(thread);
+        if (runningGen) void reconnectActiveGenerations([runningGen]);
+      }
 
       if (entry) {
         entry.updatedAt = thread.updatedAt;
@@ -4597,6 +4634,10 @@
     } else if (m.error && !m.content?.trim()) {
       bubble.classList.add('error');
       bubble.textContent = m.errorDetail || m.content || 'Generation failed';
+    } else if (m.streaming && !m.content && m.queuePosition > 0) {
+      bubble.innerHTML = '<span class="chat-typing"><i></i><i></i><i></i></span>';
+      bubble.appendChild(el('span', { class: 'muted-text', style: 'margin-left: 8px; font-size: 12px;' },
+        `Account busy — queued (#${m.queuePosition}). Stop to cancel.`));
     } else if (m.streaming && !m.content) {
       bubble.innerHTML = '<span class="chat-typing"><i></i><i></i><i></i></span>';
     } else if (m.streaming) {
@@ -5477,6 +5518,11 @@
         if (!msg.content?.trim()) msg.content = event.error || 'Generation failed';
       }
       if (event.contextWindowUsage) applyContextUsageToThread(thread, event.contextWindowUsage);
+      setQueuePosition(msg, event.queuePosition);
+      return;
+    }
+    if (event.type === 'queue') {
+      setQueuePosition(msg, event.position);
       return;
     }
     if (event.type === 'context_usage') {
@@ -5542,6 +5588,7 @@
           applyGenerationEvent(thread, msg, event);
           if (event.type === 'done') applyServerTurnTiming(msg, event);
           if (event.type === 'delta' || event.type === 'snapshot') repaint(thread, event.type === 'delta');
+          if (event.type === 'queue') repaint(thread, false);
           if (event.type === 'context_usage' || (event.type === 'snapshot' && event.contextWindowUsage)) {
             if (thread.id === state.activeId) renderContextUsage();
           }
@@ -5573,6 +5620,7 @@
       }
     } finally {
       msg.streaming = false;
+      delete msg.queuePosition;
       sanitizeAssistantMessage(msg);
       state.streams.delete(thread.id);
       settleCandidates(thread);
@@ -5745,6 +5793,11 @@
             applyServerTurnTiming(msg, json);
             continue;
           }
+          if (json.object === 'bridge.queue') {
+            setQueuePosition(msg, json.position);
+            repaint(thread, false);
+            continue;
+          }
           const delta = json.choices?.[0]?.delta;
           if (delta?.reasoning_content) {
             msg.reasoning = (msg.reasoning || '') + delta.reasoning_content;
@@ -5780,6 +5833,7 @@
       }
     } finally {
       msg.streaming = false;
+      delete msg.queuePosition;
       sanitizeAssistantMessage(msg);
       state.streams.delete(thread.id);
       settleCandidates(thread);

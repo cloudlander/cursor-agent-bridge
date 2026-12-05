@@ -6,7 +6,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { BridgeConfig } from "./config.js";
 import {
   appendWebThreadReview,
+  finalizeOrphanedStreams,
   getChatSession,
+  INTERRUPTED_BY_RESTART,
+  readWorkspaceChatStore,
   listChatSessions,
   parseAgentTranscript,
   summarizeAgentTranscript,
@@ -593,6 +596,76 @@ describe("syncWebThreadFromChatRequest", () => {
     expect(assistant?.durationMs).toBe(4200);
     expect(assistant?.thinkMs).toBe(1500);
     expect(assistant?.ts).toBe(20);
+  });
+});
+
+describe("finalizeOrphanedStreams", () => {
+  it("marks streaming assistant replies in every workspace as interrupted", async () => {
+    const config = makeTmpConfig();
+    const storesDir = path.join(path.dirname(config.sessionsLogPath), "chat-stores");
+    fs.mkdirSync(storesDir, { recursive: true });
+    const thread = (id: string, messages: WebChatThread["messages"]) => ({
+      id,
+      source: "web",
+      title: null,
+      pinned: false,
+      createdAt: 1,
+      updatedAt: 2,
+      model: "",
+      mode: "agent",
+      messages,
+    });
+    fs.writeFileSync(
+      path.join(storesDir, "default.json"),
+      JSON.stringify({
+        version: 1,
+        activeId: null,
+        threads: [
+          thread("t1", [
+            { role: "user", content: "q" },
+            { role: "assistant", content: "partial answer", streaming: true },
+          ]),
+          thread("t2", [
+            { role: "user", content: "q" },
+            { role: "assistant", content: "done" },
+          ]),
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(storesDir, "ws_4e1bf123aa4fca0a.json"),
+      JSON.stringify({
+        version: 1,
+        activeId: null,
+        threads: [
+          thread("t3", [
+            { role: "user", content: "q" },
+            { role: "assistant", content: "a", candidate: true, picked: true },
+            { role: "assistant", content: "", candidate: true, streaming: true },
+          ]),
+        ],
+      }),
+    );
+
+    expect(await finalizeOrphanedStreams(config)).toBe(2);
+
+    const def = (await readWorkspaceChatStore(config, "default")).threads;
+    expect(def[0]!.messages[1]).toMatchObject({
+      content: "partial answer",
+      streaming: false,
+      error: true,
+      errorDetail: INTERRUPTED_BY_RESTART,
+    });
+    expect(def[1]!.messages[1]).toEqual({ role: "assistant", content: "done" });
+    const ws = (await readWorkspaceChatStore(config, "ws_4e1bf123aa4fca0a")).threads;
+    expect(ws[0]!.messages[2]).toMatchObject({
+      content: "(interrupted)",
+      streaming: false,
+      error: true,
+      candidate: true,
+    });
+
+    expect(await finalizeOrphanedStreams(config)).toBe(0);
   });
 });
 

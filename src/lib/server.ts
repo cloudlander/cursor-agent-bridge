@@ -7,6 +7,7 @@ import { formatInboundAuthStartupLog } from "./env.js";
 import { createRequestListener } from "./request-listener.js";
 import { registerLiveConfig, unregisterLiveConfig } from "./runtime-config.js";
 import { initAccountPool } from "./account-pool.js";
+import { finalizeOrphanedStreams } from "./chat-store.js";
 import {
   loadAuthKeepaliveOptions,
   startAuthTokenKeepalive,
@@ -43,6 +44,13 @@ export async function startBridgeServer(
 ): Promise<BridgeHttpServer[]> {
   const { config } = opts;
   const servers: BridgeHttpServer[] = [];
+
+  try {
+    const n = await finalizeOrphanedStreams(config);
+    if (n > 0) console.log(`Marked ${n} web chat reply(s) interrupted by the previous bridge exit`);
+  } catch (err) {
+    console.error("Could not mark interrupted web chat replies:", err);
+  }
 
   if (config.configDirs && config.configDirs.length > 0) {
     if (config.multiPort) {

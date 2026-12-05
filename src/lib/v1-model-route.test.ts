@@ -1,15 +1,53 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { claudeModelRejection, routeV1Model } from "./v1-model-route.js";
+import {
+  claudeModelRejection,
+  pickV1Account,
+  routeV1Model,
+  writeAccountBusy,
+} from "./v1-model-route.js";
 
 const claudeDirs: string[] = [];
+const pool = { next: undefined as string | undefined, busy: false };
 vi.mock("./account-pool.js", () => ({
   listAccountConfigDirs: (provider: string) =>
     provider === "claude" ? claudeDirs : [],
+  getNextAccountConfigDir: () => pool.next,
+  isProviderBusy: () => pool.busy,
 }));
 
 beforeEach(() => {
   claudeDirs.length = 0;
+  pool.next = undefined;
+  pool.busy = false;
+});
+
+describe("pickV1Account", () => {
+  it("returns the rotated account", () => {
+    pool.next = "/accounts/a";
+    expect(pickV1Account("cursor")).toEqual({ configDir: "/accounts/a" });
+  });
+
+  it("falls back to the default login when there is no pool", () => {
+    expect(pickV1Account("cursor")).toEqual({ configDir: undefined });
+  });
+
+  it("signals busy when every account is at its limit", () => {
+    pool.busy = true;
+    expect(pickV1Account("claude")).toBeUndefined();
+  });
+
+  it("writes 429 account_busy with Retry-After", () => {
+    const res = { writeHead: vi.fn(), end: vi.fn() };
+    writeAccountBusy(res as never);
+    expect(res.writeHead).toHaveBeenCalledWith(
+      429,
+      expect.objectContaining({ "Retry-After": "5" }),
+    );
+    expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({
+      error: { code: "account_busy", type: "rate_limit_error" },
+    });
+  });
 });
 
 describe("routeV1Model", () => {
