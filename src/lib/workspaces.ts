@@ -11,6 +11,9 @@ import { abortWebGeneration, listActiveGenerations } from "./web-chat-generation
 
 export const DEFAULT_WORKSPACE_ID = "default";
 const WORKSPACE_ID_RE = /^ws_[0-9a-f]{16}$/;
+/** Fixed id of the built-in "Archived Chats" workspace, created on first use. It keeps the `ws_<hex>` shape so id checks and file links accept it. */
+export const ARCHIVE_WORKSPACE_ID = "ws_a4c41e0000000000";
+const ARCHIVE_WORKSPACE_NAME = "Archived Chats";
 const NAME_MAX = 64;
 
 export type ReviewerMode = "ask" | "plan";
@@ -190,6 +193,7 @@ export async function getApiWorkspaceId(config: BridgeConfig): Promise<string> {
 
 export async function setApiWorkspace(config: BridgeConfig, id: unknown): Promise<WorkspaceRecord> {
   if (typeof id !== "string" || !isWorkspaceId(id)) throw new Error("Workspace not found");
+  if (id === ARCHIVE_WORKSPACE_ID) throw new Error("The Archived Chats workspace cannot be used for API requests");
   return registryMutex.run(() => {
     const records = readRegistrySync(config);
     const record = records.find((row) => row.id === id);
@@ -392,6 +396,30 @@ export async function createWorkspace(
   });
 }
 
+/**
+ * The built-in "Archived Chats" workspace; created hidden (`archived`) on first use.
+ * An existing record is returned as is, so a rename or un-archive by the user sticks.
+ */
+export async function ensureArchiveWorkspace(config: BridgeConfig): Promise<WorkspaceRecord> {
+  return registryMutex.run(() => {
+    const records = readRegistrySync(config);
+    const existing = records.find((row) => row.id === ARCHIVE_WORKSPACE_ID);
+    if (existing) return existing;
+    const record: WorkspaceRecord = {
+      id: ARCHIVE_WORKSPACE_ID,
+      name: ARCHIVE_WORKSPACE_NAME,
+      dirName: ARCHIVE_WORKSPACE_ID,
+      isDefault: false,
+      createdAt: Date.now(),
+      archived: true,
+    };
+    ensureUserWorkspaceDir(config, record);
+    records.push(record);
+    writeRegistrySync(workspacesRegistryPath(config), records);
+    return record;
+  });
+}
+
 export async function renameWorkspace(
   config: BridgeConfig,
   id: string,
@@ -457,6 +485,7 @@ export async function deleteWorkspace(
   id: string,
 ): Promise<void> {
   if (id === DEFAULT_WORKSPACE_ID) throw new Error("The default workspace cannot be deleted");
+  if (id === ARCHIVE_WORKSPACE_ID) throw new Error("The Archived Chats workspace cannot be deleted");
   if (!isWorkspaceId(id)) throw new Error("Workspace not found");
   return registryMutex.run(() => {
     const records = readRegistrySync(config);
@@ -659,6 +688,16 @@ export async function handleWorkspaceApi(
       json(res, 400, { error: { message, code: "invalid_request" } });
       return;
     }
+  }
+
+  if (req.method === "POST" && pathname === "/api/workspaces/archive-target") {
+    try {
+      json(res, 200, { workspace: await ensureArchiveWorkspace(config) });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not create workspace";
+      json(res, 500, { error: { message, code: "archive_failed" } });
+    }
+    return;
   }
 
   const agentsMd = AGENTS_MD_ROUTE.exec(pathname);

@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { BridgeConfig } from "./config.js";
 import {
+  ARCHIVE_WORKSPACE_ID,
   createWorkspace,
   deleteWorkspace,
+  ensureArchiveWorkspace,
   getApiWorkspaceId,
   listWorkspaces,
   normalizeWorkspaceName,
@@ -166,6 +168,33 @@ describe("workspace archive", () => {
     await expect(setWorkspaceArchived(config, lab.id, "yes")).rejects.toThrow(/boolean/);
     await setApiWorkspace(config, lab.id);
     await expect(setWorkspaceArchived(config, lab.id, true)).rejects.toThrow(/API requests/);
+  });
+});
+
+describe("Archived Chats workspace", () => {
+  it("is created hidden on first use, once, and keeps the user's later changes", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    const first = await ensureArchiveWorkspace(config);
+    expect(first).toMatchObject({ id: ARCHIVE_WORKSPACE_ID, name: "Archived Chats", archived: true });
+    expect(fs.existsSync(path.join(userWorkspacesRoot(config), ARCHIVE_WORKSPACE_ID))).toBe(true);
+
+    await renameWorkspace(config, ARCHIVE_WORKSPACE_ID, "Old stuff");
+    await setWorkspaceArchived(config, ARCHIVE_WORKSPACE_ID, false);
+    const again = await ensureArchiveWorkspace(config);
+    expect(again.name).toBe("Old stuff");
+    expect(again.archived).toBeUndefined();
+    expect((await listWorkspaces(config)).filter((w) => w.id === ARCHIVE_WORKSPACE_ID)).toHaveLength(1);
+  });
+
+  it("cannot be deleted or used for API requests", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ws-"));
+    tmpDirs.push(dir);
+    const config = testConfig(dir);
+    await ensureArchiveWorkspace(config);
+    await expect(deleteWorkspace(config, ARCHIVE_WORKSPACE_ID)).rejects.toThrow(/cannot be deleted/);
+    await expect(setApiWorkspace(config, ARCHIVE_WORKSPACE_ID)).rejects.toThrow(/API requests/);
   });
 });
 

@@ -1,0 +1,137 @@
+(() => {
+  'use strict';
+
+  const FORMAT = 'cursor-bridge-chat';
+  const VERSION = 1;
+  const KEPT_FIELDS = [
+    'reasoning', 'ts', 'durationMs', 'thinkMs', 'runInfo',
+    'candidate', 'picked', 'reviews', 'error', 'errorDetail',
+  ];
+
+  /** Attachments and generated files are not exported; their names stay in the text. */
+  function exportMessageContent(m) {
+    const names = (m.attachments || []).map(a => a?.name).filter(Boolean);
+    const note = names.length ? `[Attached: ${names.join(', ')}]` : '';
+    return [m.content || '', note].filter(Boolean).join('\n\n');
+  }
+
+  function exportableMessages(messages) {
+    return (messages || []).filter(m => !m.streaming && (m.content || m.attachments?.length));
+  }
+
+  function chatToJson(thread, title) {
+    const messages = exportableMessages(thread.messages).map(m => {
+      const out = { role: m.role, content: exportMessageContent(m) };
+      for (const key of KEPT_FIELDS) {
+        if (m[key] !== undefined && m[key] !== null && m[key] !== false) out[key] = m[key];
+      }
+      return out;
+    });
+    return JSON.stringify({
+      format: FORMAT,
+      version: VERSION,
+      title,
+      exportedAt: new Date().toISOString(),
+      model: thread.model || '',
+      mode: thread.mode || '',
+      messages,
+    }, null, 2);
+  }
+
+  function chatToMarkdown(thread, title) {
+    return [`# ${title}`, '']
+      .concat(
+        exportableMessages(thread.messages)
+          .filter(m => m.content)
+          .map(m => `## ${m.role === 'user' ? 'You' : 'Agent'}\n\n${m.content}\n`),
+      )
+      .join('\n');
+  }
+
+  /** Returns `{ title, model, mode, messages }` or throws an Error with a readable message. */
+  function parseChatJson(text) {
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error('Not a valid JSON file');
+    }
+    if (!data || data.format !== FORMAT) throw new Error('Not a Cursor Bridge chat export');
+    if (data.version !== VERSION) throw new Error(`Unsupported export version: ${data.version}`);
+    if (!Array.isArray(data.messages)) throw new Error('The export has no messages');
+    const messages = data.messages.map((m, i) => {
+      if (!m || (m.role !== 'user' && m.role !== 'assistant') || typeof m.content !== 'string') {
+        throw new Error(`Invalid message #${i + 1}`);
+      }
+      const out = { role: m.role, content: m.content };
+      for (const key of KEPT_FIELDS) if (m[key] !== undefined) out[key] = m[key];
+      return out;
+    });
+    if (!messages.length) throw new Error('The export has no messages');
+    return {
+      title: typeof data.title === 'string' ? data.title.trim() : '',
+      model: typeof data.model === 'string' ? data.model : '',
+      mode: typeof data.mode === 'string' ? data.mode : '',
+      messages,
+    };
+  }
+
+  /** Reads the format `chatToMarkdown` writes: `# Title`, then `## You` / `## Agent` sections. */
+  function parseChatMarkdown(text) {
+    const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+    let title = '';
+    const messages = [];
+    let current = null;
+    let fence = null;
+    const flush = () => {
+      if (current) {
+        const content = current.lines.join('\n').trim();
+        if (content) messages.push({ role: current.role, content });
+      }
+      current = null;
+    };
+    for (const line of lines) {
+      const fenceMatch = /^\s*(```+|~~~+)/.exec(line);
+      if (fenceMatch) {
+        if (!fence) fence = fenceMatch[1][0];
+        else if (fenceMatch[1][0] === fence) fence = null;
+      }
+      if (!fence) {
+        const section = /^##\s+(You|Agent)\s*$/.exec(line);
+        if (section) {
+          flush();
+          current = { role: section[1] === 'You' ? 'user' : 'assistant', lines: [] };
+          continue;
+        }
+        const heading = /^#\s+(.+?)\s*$/.exec(line);
+        if (heading && !current && !title) {
+          title = heading[1];
+          continue;
+        }
+      }
+      if (current) current.lines.push(line);
+    }
+    flush();
+    if (!messages.length) throw new Error('No "## You" / "## Agent" sections found in this file');
+    return { title, model: '', mode: '', messages };
+  }
+
+  /** JSON files (by extension or leading `{`) use the JSON reader, anything else is read as Markdown. */
+  function parseChatFile(filename, text) {
+    const isJson = /\.json$/i.test(filename || '') || /^\s*\{/.test(text);
+    return isJson ? parseChatJson(text) : parseChatMarkdown(text);
+  }
+
+  function exportFileName(title, ext) {
+    return `${String(title || '').replace(/[^\w\-]+/g, '_').slice(0, 40) || 'chat'}.${ext}`;
+  }
+
+  window.ChatTransfer = {
+    chatToJson,
+    chatToMarkdown,
+    parseChatJson,
+    parseChatMarkdown,
+    parseChatFile,
+    exportFileName,
+  };
+})();

@@ -75,6 +75,8 @@
   const THREADS_KEY = 'cursor-bridge-chat-threads';
   const ACTIVE_KEY = 'cursor-bridge-chat-active';
   const THEME_KEY = 'cursor-bridge-chat-theme';
+  /** Built-in workspace the Archive action moves chats to; the server creates it on first use. */
+  const ARCHIVE_WORKSPACE_ID = 'ws_a4c41e0000000000';
   const SIDEBAR_KEY = 'cursor-bridge-chat-sidebar';
   const SIDEBAR_WIDTH_KEY = 'cursor-bridge-chat-sidebar-width';
   const SIDEBAR_WIDTH_MIN = 200;
@@ -247,14 +249,23 @@
     setTimeout(() => { btn.textContent = prev; }, 1400);
   }
 
-  function toast(msg) {
+  /** `action` is `{ label, onClick }`; a toast with an action stays longer. */
+  function toast(msg, action) {
     const t = el('div', { class: 'chat-toast' }, msg);
-    document.body.appendChild(t);
-    requestAnimationFrame(() => t.classList.add('show'));
-    setTimeout(() => {
+    const dismiss = () => {
       t.classList.remove('show');
       setTimeout(() => t.remove(), 250);
-    }, 2200);
+    };
+    if (action) {
+      t.appendChild(el('button', {
+        type: 'button',
+        class: 'chat-toast-action',
+        onclick: () => { dismiss(); action.onClick(); },
+      }, action.label));
+    }
+    document.body.appendChild(t);
+    requestAnimationFrame(() => t.classList.add('show'));
+    setTimeout(dismiss, action ? 7000 : 2200);
   }
 
   // ───────────────────────── markdown ─────────────────────────
@@ -2229,7 +2240,7 @@
           'aria-label': ws.archived ? 'Unarchive workspace' : 'Archive workspace',
           onclick: e => { e.stopPropagation(); void setWorkspaceArchived(ws, !ws.archived); },
         }, ws.archived ? '📤' : '📦'),
-        ws.isDefault ? null : el('button', {
+        ws.isDefault || ws.id === ARCHIVE_WORKSPACE_ID ? null : el('button', {
           type: 'button',
           class: 'chat-thread-btn danger',
           title: 'Delete workspace',
@@ -2504,7 +2515,8 @@
     const cancelBtn = el('button', { type: 'button', class: 'btn small' }, 'Cancel');
     // The default workspace is the fallback, so it can only be left by picking another workspace.
     const lockedOn = ws.isDefault && apiOriginal;
-    const apiCheck = el('input', { type: 'checkbox', class: 'chat-md-editor-api-check', disabled: lockedOn || undefined });
+    const apiLocked = lockedOn || ws.id === ARCHIVE_WORKSPACE_ID;
+    const apiCheck = el('input', { type: 'checkbox', class: 'chat-md-editor-api-check', disabled: apiLocked || undefined });
     apiCheck.checked = apiOriginal;
     const apiRow = el('label', { class: 'chat-md-editor-api' },
       apiCheck,
@@ -2512,7 +2524,9 @@
       el('span', { class: 'chat-md-editor-hint muted-text' },
         lockedOn
           ? 'Default is used until another workspace is selected'
-          : 'Applies to /v1/* calls without an X-Cursor-Workspace header'),
+          : apiLocked
+            ? 'Archived Chats cannot be used for API requests'
+            : 'Applies to /v1/* calls without an X-Cursor-Workspace header'),
     );
 
     const render = () => {
@@ -2586,7 +2600,7 @@
         saving = false;
         area.readOnly = false;
         saveBtn.disabled = false;
-        apiCheck.disabled = lockedOn;
+        apiCheck.disabled = apiLocked;
         updateStatus();
         toast(e.message || 'Save failed');
       }
@@ -3116,11 +3130,14 @@
     }
   }
 
-  /** Modal listing every workspace except `fromId`; resolves to a workspace id, 'new', or null. */
-  function pickMoveTarget(fromId) {
+  /**
+   * Modal listing every workspace except `fromId`; resolves to a workspace id, 'new', or null.
+   * `allowCurrent` lists `fromId` too (marked and preselected); `title` and `note` replace the Move heading.
+   */
+  function pickMoveTarget(fromId, { title = 'Move chat to…', allowCurrent = false, note = '' } = {}) {
     return new Promise(resolve => {
-      const candidates = state.workspaces.filter(w => w.id !== fromId);
-      const hasArchived = candidates.some(w => w.archived);
+      const candidates = state.workspaces.filter(w => allowCurrent || w.id !== fromId);
+      const hasArchived = candidates.some(w => w.archived && w.id !== fromId);
       let backdrop;
       const finish = value => {
         document.removeEventListener('keydown', onKey, true);
@@ -3140,8 +3157,12 @@
       const list = el('div', { class: 'chat-move-list chat-move-list-scroll' });
       const renderList = showArchived => {
         list.replaceChildren(...candidates
-          .filter(w => showArchived || !w.archived)
-          .map(w => choice(w.archived ? `${w.name} (archived)` : w.name, w.id)));
+          .filter(w => showArchived || !w.archived || w.id === fromId)
+          .map(w => {
+            const isCurrent = allowCurrent && w.id === fromId;
+            const label = `${w.name}${w.archived ? ' (archived)' : ''}${isCurrent ? ' (current)' : ''}`;
+            return choice(label, w.id, isCurrent ? ' chat-move-choice-default' : '');
+          }));
       };
       renderList(false);
       const archivedToggle = hasArchived
@@ -3157,8 +3178,9 @@
         class: 'chat-move-backdrop',
         onclick: e => { if (e.target === backdrop) finish(null); },
       },
-        el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Move chat to workspace' },
-          el('h2', { class: 'chat-move-title' }, 'Move chat to…'),
+        el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+          el('h2', { class: 'chat-move-title' }, title),
+          note ? el('p', { class: 'chat-move-note' }, note) : null,
           archivedToggle,
           list,
           choice('+ New workspace', 'new', ' chat-move-choice-new'),
@@ -3169,38 +3191,99 @@
       );
       document.addEventListener('keydown', onKey, true);
       document.body.appendChild(backdrop);
-      backdrop.querySelector('.chat-move-choice')?.focus();
+      (backdrop.querySelector('.chat-move-choice-default') || backdrop.querySelector('.chat-move-choice'))?.focus();
     });
   }
 
-  async function moveThread(id) {
+  /** Thread to copy, move or archive, or null (with a toast) when it cannot be transferred now. */
+  function transferableThread(id, verb) {
     const t = state.threads.find(x => x.id === id);
-    const entry = catalogEntry(id);
-    if (!t || entry?.readOnly) {
+    if (!t || catalogEntry(id)?.readOnly) {
       toast('External sessions are read-only');
-      return;
+      return null;
     }
     if (state.streams.has(id)) {
-      toast('Stop the running reply before moving this chat');
-      return;
+      toast(`Stop the running reply before ${verb} this chat`);
+      return null;
     }
-    const fromId = t.workspaceId || state.currentWorkspaceId || 'default';
-    const choiceId = await pickMoveTarget(fromId);
-    if (!choiceId) return;
-    let newWorkspace = null;
-    if (choiceId === 'new') {
-      let templates = [];
-      try {
-        templates = await fetchWorkspaceTemplates();
-      } catch {
-        // Template list is optional; create an empty workspace instead.
-      }
-      newWorkspace = await promptNewWorkspace(templates, threadTitle(t));
-      if (!newWorkspace) return;
-    }
+    return t;
+  }
 
+  /** Asks where a chat goes; resolves to `{ id }`, `{ newWorkspace }`, or null when cancelled. */
+  async function promptTransferTarget(fromId, newWorkspaceName, pickOptions) {
+    const choiceId = await pickMoveTarget(fromId, pickOptions);
+    if (!choiceId) return null;
+    if (choiceId !== 'new') return { id: choiceId };
+    let templates = [];
+    try {
+      templates = await fetchWorkspaceTemplates();
+    } catch {
+      // Template list is optional; create an empty workspace instead.
+    }
+    const newWorkspace = await promptNewWorkspace(templates, newWorkspaceName);
+    return newWorkspace ? { newWorkspace } : null;
+  }
+
+  /** Workspace id for a transfer target, creating the workspace first when needed (`{ archive: true }` is Archived Chats). */
+  async function ensureTransferWorkspace(target) {
+    if (target.id) return target.id;
+    if (target.archive) {
+      const r = await apiFetch('/api/workspaces/archive-target', { method: 'POST' });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.workspace?.id) throw new Error(data?.error?.message || 'Could not open Archived Chats');
+      const known = state.workspaces.find(w => w.id === data.workspace.id);
+      if (known) Object.assign(known, data.workspace);
+      else state.workspaces.push(data.workspace);
+      return data.workspace.id;
+    }
+    const r = await apiFetch('/api/workspaces', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: target.newWorkspace.name, templateId: target.newWorkspace.templateId || undefined }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok || !data.workspace?.id) throw new Error(data?.error?.message || 'Could not create workspace');
+    state.workspaces.push(data.workspace);
+    state.loadedWorkspaces.add(data.workspace.id);
+    state.activeByWorkspace[data.workspace.id] = null;
+    return data.workspace.id;
+  }
+
+  /** The server must hold the latest metadata before a chat is copied or leaves its store. */
+  async function flushThreadsToServer(id) {
+    if (state.persistTimer) {
+      clearTimeout(state.persistTimer);
+      state.persistTimer = null;
+    }
+    await persistThreads();
+    if (state.dirtyThreadIds.has(id)) throw new Error('Could not save the chat first');
+  }
+
+  async function moveThread(id) {
+    const t = transferableThread(id, 'moving');
+    if (!t) return;
+    const fromId = t.workspaceId || state.currentWorkspaceId || 'default';
+    const target = await promptTransferTarget(fromId, threadTitle(t));
+    if (!target) return;
+    await performMove(id, fromId, target);
+  }
+
+  /** Move to the built-in Archived Chats workspace, which is created on first use and hidden by default. */
+  async function archiveThread(id) {
+    const t = transferableThread(id, 'archiving');
+    if (!t) return;
+    const fromId = t.workspaceId || state.currentWorkspaceId || 'default';
+    if (fromId === ARCHIVE_WORKSPACE_ID) return;
+    const archiveName = state.workspaces.find(w => w.id === ARCHIVE_WORKSPACE_ID)?.name || 'Archived Chats';
+    if (!confirm(`Move "${threadTitle(t)}" to "${archiveName}"?`)) return;
+    await performMove(id, fromId, { archive: true });
+  }
+
+  /** Move a chat to `target` (see `ensureTransferWorkspace`); archiving stays in the current workspace and offers an Open link. */
+  async function performMove(id, fromId, target) {
+    const archive = !!target.archive;
     const progress = showOperationProgress({
-      title: 'Moving chat…',
+      title: archive ? 'Archiving chat…' : 'Moving chat…',
       hint: 'Moving the conversation and its uploaded and downloaded files.',
     });
     const hideProgress = progress.close;
@@ -3208,28 +3291,8 @@
     for (let i = 0; i < 100 && state.sessionSyncBusy; i++) await new Promise(r => setTimeout(r, 50));
     state.sessionSyncBusy = true;
     try {
-      let toId = choiceId;
-      if (choiceId === 'new') {
-        const r = await apiFetch('/api/workspaces', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name: newWorkspace.name, templateId: newWorkspace.templateId || undefined }),
-        });
-        const data = await r.json().catch(() => ({}));
-        if (!r.ok || !data.workspace?.id) throw new Error(data?.error?.message || 'Could not create workspace');
-        state.workspaces.push(data.workspace);
-        toId = data.workspace.id;
-        state.loadedWorkspaces.add(toId);
-        state.activeByWorkspace[toId] = null;
-      }
-
-      // The server must hold the latest metadata before the thread leaves its store.
-      if (state.persistTimer) {
-        clearTimeout(state.persistTimer);
-        state.persistTimer = null;
-      }
-      await persistThreads();
-      if (state.dirtyThreadIds.has(id)) throw new Error('Could not save the chat before moving');
+      const toId = await ensureTransferWorkspace(target);
+      await flushThreadsToServer(id);
 
       const r = await apiFetch('/api/chat/move', {
         method: 'POST',
@@ -3237,7 +3300,7 @@
         body: JSON.stringify({ threadId: id, fromWorkspaceId: fromId, toWorkspaceId: toId }),
       });
       const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data?.error?.message || 'Move failed');
+      if (!r.ok) throw new Error(data?.error?.message || (archive ? 'Archive failed' : 'Move failed'));
 
       state.threads = state.threads.filter(x => x.id !== id);
       state.sessionCatalog = state.sessionCatalog.filter(x => x.id !== id);
@@ -3250,16 +3313,135 @@
       const pending = state.workspaceLoads.get(toId);
       if (pending) await pending.catch(() => undefined);
       await pullWorkspace(toId);
+      if (archive) {
+        if (state.activeId === id) {
+          state.activeId = state.activeByWorkspace[fromId] ?? null;
+          if (!state.activeId) ensureActiveThread();
+          markActiveIdDirty();
+        }
+        renderAll();
+        const name = state.workspaces.find(w => w.id === toId)?.name || 'Archived Chats';
+        toast(`Archived to "${name}"`, {
+          label: 'Open',
+          onClick: () => {
+            setWorkspaceCollapsed(toId, false);
+            state.activeByWorkspace[toId] = id;
+            selectThread(id);
+          },
+        });
+        return;
+      }
       setWorkspaceCollapsed(toId, false);
       state.activeByWorkspace[toId] = id;
       await ensureExternalSessionLoaded(id);
       selectThread(id);
     } catch (e) {
-      toast(e.message || 'Move failed');
+      toast(e.message || (archive ? 'Archive failed' : 'Move failed'));
       renderAll();
     } finally {
       state.sessionSyncBusy = false;
       hideProgress();
+    }
+  }
+
+  /** Copy a chat, its uploads and outputs into a workspace (the current one included) and open the copy. */
+  async function copyThread(id) {
+    const t = transferableThread(id, 'copying');
+    if (!t) return;
+    const fromId = t.workspaceId || state.currentWorkspaceId || 'default';
+    const target = await promptTransferTarget(fromId, `${threadTitle(t)} (copy)`, {
+      title: 'Copy chat to…',
+      allowCurrent: true,
+    });
+    if (!target) return;
+    const progress = showOperationProgress({
+      title: 'Copying chat…',
+      hint: 'Copying the conversation and its uploaded and downloaded files.',
+    });
+    try {
+      await withSessionSyncPaused(async () => {
+        const toId = await ensureTransferWorkspace(target);
+        await flushThreadsToServer(id);
+        const r = await apiFetch('/api/chat/copy', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ threadId: id, fromWorkspaceId: fromId, toWorkspaceId: toId }),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data.threadId) throw new Error(data?.error?.message || 'Copy failed');
+        const pending = state.workspaceLoads.get(toId);
+        if (pending) await pending.catch(() => undefined);
+        await pullWorkspace(toId);
+        setWorkspaceCollapsed(toId, false);
+        state.activeByWorkspace[toId] = data.threadId;
+        await ensureExternalSessionLoaded(data.threadId);
+        selectThread(data.threadId);
+      });
+    } catch (e) {
+      toast(e.message || 'Copy failed');
+      renderAll();
+    } finally {
+      progress.close();
+    }
+  }
+
+  const MAX_IMPORT_BYTES = 20 * 1024 * 1024;
+
+  /** Read a JSON or Markdown chat file, ask for the target workspace (current one preselected) and save it as a new chat. */
+  async function importChatFile(file) {
+    let parsed;
+    try {
+      if (file.size > MAX_IMPORT_BYTES) throw new Error('File is too large to import');
+      parsed = window.ChatTransfer.parseChatFile(file.name, await file.text());
+    } catch (e) {
+      toast(e.message || 'Could not read the file');
+      return;
+    }
+    const title = parsed.title || file.name.replace(/\.[^.]+$/, '') || 'Imported chat';
+    const currentId = state.currentWorkspaceId || 'default';
+    const target = await promptTransferTarget(currentId, title, {
+      title: 'Import chat to…',
+      allowCurrent: true,
+      note: `"${title}" · ${parsed.messages.length} messages`,
+    });
+    if (!target) return;
+    const progress = showOperationProgress({ title: 'Importing chat…', hint: `Saving "${title}".` });
+    try {
+      await withSessionSyncPaused(async () => {
+        const toId = await ensureTransferWorkspace(target);
+        const now = Date.now();
+        const thread = {
+          id: uuid(),
+          source: 'web',
+          workspaceId: toId,
+          title,
+          pinned: false,
+          createdAt: now,
+          updatedAt: now,
+          model: '',
+          mode: '',
+          accountConfigDir: activeAccountConfigDir() || '',
+          messages: parsed.messages.map(m => ({ ...m, ts: m.ts ?? now })),
+        };
+        const r = await apiFetch('/api/chat/threads', {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ workspaceId: toId, threads: [thread], activeId: thread.id }),
+        });
+        if (!r.ok) throw new Error('Could not save the imported chat');
+        const pending = state.workspaceLoads.get(toId);
+        if (pending) await pending.catch(() => undefined);
+        await pullWorkspace(toId);
+        setWorkspaceCollapsed(toId, false);
+        state.activeByWorkspace[toId] = thread.id;
+        await ensureExternalSessionLoaded(thread.id);
+        selectThread(thread.id);
+      });
+    } catch (e) {
+      toast(e.message || 'Import failed');
+      renderAll();
+    } finally {
+      progress.close();
     }
   }
 
@@ -6352,28 +6534,149 @@
     }
   }
 
-  function exportThread() {
+  /** Small modal with one button per option; resolves to the chosen value (the first option is focused) or null. */
+  function pickOption({ title, note = '', options }) {
+    return new Promise(resolve => {
+      let backdrop;
+      const finish = value => {
+        document.removeEventListener('keydown', onKey, true);
+        backdrop.remove();
+        resolve(value);
+      };
+      const onKey = e => {
+        if (e.key !== 'Escape') return;
+        e.stopPropagation();
+        finish(null);
+      };
+      backdrop = el('div', {
+        class: 'chat-move-backdrop',
+        onclick: e => { if (e.target === backdrop) finish(null); },
+      },
+        el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+          el('h2', { class: 'chat-move-title' }, title),
+          note ? el('p', { class: 'chat-move-note' }, note) : null,
+          el('div', { class: 'chat-move-list' },
+            ...options.map(o => el('button', {
+              type: 'button',
+              class: 'chat-move-choice',
+              onclick: () => finish(o.value),
+            }, o.label)),
+          ),
+          el('div', { class: 'chat-move-foot' },
+            el('button', { type: 'button', class: 'btn small', onclick: () => finish(null) }, 'Cancel'),
+          ),
+        ),
+      );
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(backdrop);
+      backdrop.querySelector('.chat-move-choice')?.focus();
+    });
+  }
+
+  async function exportThread() {
     const t = activeThread();
     if (!t?.messages.length) {
       toast('Nothing to export yet');
       return;
     }
-    const md = [`# ${threadTitle(t)}`, '']
-      .concat(
-        t.messages
-          .filter(m => m.content && !m.streaming)
-          .map(m => `## ${m.role === 'user' ? 'You' : 'Agent'}\n\n${m.content}\n`),
-      )
-      .join('\n');
-    const blob = new Blob([md], { type: 'text/markdown' });
+    const format = await pickOption({
+      title: 'Export chat',
+      note: 'JSON keeps the full structure and can be imported again. Attachments and generated files are not included.',
+      options: [
+        { label: 'JSON (default)', value: 'json' },
+        { label: 'Markdown', value: 'md' },
+      ],
+    });
+    if (!format) return;
+    const title = threadTitle(t);
+    const transfer = window.ChatTransfer;
+    const isJson = format === 'json';
+    const blob = new Blob(
+      [isJson ? transfer.chatToJson(t, title) : transfer.chatToMarkdown(t, title)],
+      { type: isJson ? 'application/json' : 'text/markdown' },
+    );
     const a = el('a', {
       href: URL.createObjectURL(blob),
-      download: `${threadTitle(t).replace(/[^\w\-]+/g, '_').slice(0, 40) || 'chat'}.md`,
+      download: transfer.exportFileName(title, isJson ? 'json' : 'md'),
     });
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  /** Disable the menu entries that do not apply to the open chat. */
+  function updateChatMenuState() {
+    const menu = $('chat-menu');
+    if (!menu) return;
+    const t = activeThread();
+    const unavailable = !t || isReadOnlySession(t.id) || state.streams.has(t.id);
+    const inArchive = (t?.workspaceId || state.currentWorkspaceId) === ARCHIVE_WORKSPACE_ID;
+    const disabled = {
+      export: !t?.messages.length,
+      copy: unavailable,
+      move: unavailable,
+      archive: unavailable || inArchive,
+    };
+    for (const item of menu.querySelectorAll('.chat-menu-item')) {
+      item.disabled = !!disabled[item.dataset.action];
+    }
+  }
+
+  function setupChatMenu() {
+    const btn = $('chat-more-menu');
+    const menu = $('chat-menu');
+    const fileInput = $('chat-import-file');
+    if (!btn || !menu) return;
+    const close = () => {
+      menu.hidden = true;
+      btn.setAttribute('aria-expanded', 'false');
+    };
+    const open = () => {
+      updateChatMenuState();
+      menu.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+      menu.querySelector('.chat-menu-item:not(:disabled)')?.focus();
+    };
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (menu.hidden) open();
+      else close();
+    });
+    document.addEventListener('click', e => {
+      if (!menu.hidden && !menu.contains(e.target)) close();
+    });
+    document.addEventListener('keydown', e => {
+      if (menu.hidden) return;
+      if (e.key === 'Escape') {
+        close();
+        btn.focus();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const items = [...menu.querySelectorAll('.chat-menu-item:not(:disabled)')];
+        const at = items.indexOf(document.activeElement);
+        const next = e.key === 'ArrowDown' ? at + 1 : at - 1;
+        items[(next + items.length) % items.length]?.focus();
+      }
+    });
+    menu.addEventListener('click', e => {
+      const item = e.target.closest('.chat-menu-item');
+      if (!item || item.disabled) return;
+      close();
+      const id = state.activeId;
+      switch (item.dataset.action) {
+        case 'import': fileInput?.click(); break;
+        case 'export': void exportThread(); break;
+        case 'copy': void copyThread(id); break;
+        case 'move': void moveThread(id); break;
+        case 'archive': void archiveThread(id); break;
+      }
+    });
+    fileInput?.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      fileInput.value = '';
+      if (file) void importChatFile(file);
+    });
   }
 
   const THEME_ORDER = ['dark', 'light', 'cloudera'];
@@ -6555,7 +6858,7 @@
     });
     $('chat-send')?.addEventListener('click', sendMessage);
     $('chat-stop')?.addEventListener('click', stopGenerating);
-    $('chat-export')?.addEventListener('click', exportThread);
+    setupChatMenu();
     $('chat-theme')?.addEventListener('click', toggleTheme);
     $('chat-active-filter')?.addEventListener('click', toggleActiveFilter);
     $('chat-show-archived')?.addEventListener('click', toggleShowArchived);
