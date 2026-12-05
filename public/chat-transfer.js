@@ -76,7 +76,7 @@
     };
   }
 
-  /** Reads the format `chatToMarkdown` writes: `# Title`, then `## You` / `## Agent` sections. */
+  /** Reads the format `chatToMarkdown` writes: `# Title`, then `## You` / `## Agent` sections; `## User` / `## Assistant` (any case, optional trailing colon) are accepted too. */
   function parseChatMarkdown(text) {
     const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
     let title = '';
@@ -97,10 +97,10 @@
         else if (fenceMatch[1][0] === fence) fence = null;
       }
       if (!fence) {
-        const section = /^##\s+(You|Agent)\s*$/.exec(line);
+        const section = /^##\s+(You|User|Agent|Assistant)\s*:?\s*$/i.exec(line);
         if (section) {
           flush();
-          current = { role: section[1] === 'You' ? 'user' : 'assistant', lines: [] };
+          current = { role: /^(you|user)$/i.test(section[1]) ? 'user' : 'assistant', lines: [] };
           continue;
         }
         const heading = /^#\s+(.+?)\s*$/.exec(line);
@@ -112,7 +112,7 @@
       if (current) current.lines.push(line);
     }
     flush();
-    if (!messages.length) throw new Error('No "## You" / "## Agent" sections found in this file');
+    if (!messages.length) throw new Error('No "## User" / "## Assistant" (or "## You" / "## Agent") sections found in this file');
     return { title, model: '', mode: '', messages };
   }
 

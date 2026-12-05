@@ -3389,15 +3389,43 @@
 
   /** Read a JSON or Markdown chat file, ask for the target workspace (current one preselected) and save it as a new chat. */
   async function importChatFile(file) {
-    let parsed;
+    let text;
     try {
       if (file.size > MAX_IMPORT_BYTES) throw new Error('File is too large to import');
-      parsed = window.ChatTransfer.parseChatFile(file.name, await file.text());
+      text = await file.text();
     } catch (e) {
       toast(e.message || 'Could not read the file');
       return;
     }
-    const title = parsed.title || file.name.replace(/\.[^.]+$/, '') || 'Imported chat';
+    await importChatText(file.name, text);
+  }
+
+  async function importChatClipboard() {
+    let text;
+    try {
+      if (!navigator.clipboard?.readText) throw new Error('Clipboard access is not available in this browser');
+      text = await navigator.clipboard.readText();
+    } catch (e) {
+      toast(e.message || 'Could not read the clipboard');
+      return;
+    }
+    if (!text.trim()) {
+      toast('Clipboard is empty');
+      return;
+    }
+    await importChatText('clipboard.md', text);
+  }
+
+  async function importChatText(fileName, text) {
+    let parsed;
+    try {
+      if (text.length > MAX_IMPORT_BYTES) throw new Error('Content is too large to import');
+      parsed = window.ChatTransfer.parseChatFile(fileName, text);
+    } catch (e) {
+      toast(e.message || 'Could not read the content');
+      return;
+    }
+    const title = parsed.title || fileName.replace(/\.[^.]+$/, '') || 'Imported chat';
     const currentId = state.currentWorkspaceId || 'default';
     const target = await promptTransferTarget(currentId, title, {
       title: 'Import chat to…',
@@ -6610,7 +6638,7 @@
     const menu = $('chat-menu');
     if (!menu) return;
     const t = activeThread();
-    const unavailable = !t || isReadOnlySession(t.id) || state.streams.has(t.id);
+    const unavailable = !t || isReadOnlySession(t.id) || state.streams.has(t.id) || !t.messages.length;
     const inArchive = (t?.workspaceId || state.currentWorkspaceId) === ARCHIVE_WORKSPACE_ID;
     const disabled = {
       export: !t?.messages.length,
@@ -6666,6 +6694,7 @@
       const id = state.activeId;
       switch (item.dataset.action) {
         case 'import': fileInput?.click(); break;
+        case 'import-clipboard': void importChatClipboard(); break;
         case 'export': void exportThread(); break;
         case 'copy': void copyThread(id); break;
         case 'move': void moveThread(id); break;

@@ -75,6 +75,15 @@ describe("chat Markdown import", () => {
     ]);
   });
 
+  it("accepts ## User and ## Assistant headings", () => {
+    const md = "## User\n\nhello\n\n## Assistant\n\nhi\n\n## user:\n\nmore\n";
+    expect(t.parseChatMarkdown(md).messages).toEqual([
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi" },
+      { role: "user", content: "more" },
+    ]);
+  });
+
   it("rejects text without sections", () => {
     expect(() => t.parseChatMarkdown("just text")).toThrow(/sections/);
   });
