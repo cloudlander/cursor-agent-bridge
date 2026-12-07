@@ -149,6 +149,43 @@ describe("dynamic-app-supervisor", () => {
     }
   }, 30_000);
 
+  it("records the pid of an app that does not report one, so a later bridge can stop it", async () => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dyn-supervisor-"));
+    const appsDir = path.join(tmp, "apps");
+    const catalogDir = path.join(appsDir, ".catalog");
+    fs.mkdirSync(catalogDir, { recursive: true });
+    const script = path.join(tmp, "quiet.mjs");
+    const pidFile = path.join(tmp, "pid");
+    const probe = http.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise((resolve) => probe.close(resolve));
+    fs.writeFileSync(
+      script,
+      `import http from "node:http"; import fs from "node:fs";
+http.createServer((req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, name: "quiet" })); })
+  .listen(${port}, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)));`,
+    );
+    const now = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(catalogDir, "quiet.json"),
+      JSON.stringify({
+        name: "quiet",
+        port,
+        ttlMs: 60_000,
+        registeredAt: now,
+        heartbeatAt: now,
+        desired: "running",
+        launch: { command: process.execPath, args: [script], cwd: tmp },
+      }),
+    );
+
+    startDynamicAppSupervisor(appsDir, { intervalMs: 200, startupGraceMs: 1_500 });
+    const pid = Number(await waitFor(pidFile, 8_000));
+    expect(readCatalogEntry(appsDir, "quiet")?.pid).toBe(pid);
+    await deleteDynamicApp(appsDir, "quiet");
+  }, 15_000);
+
   it("refuses Stop without a launch command and lets Restart clear a stale Stop", async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dyn-supervisor-"));
     const appsDir = path.join(tmp, "apps");

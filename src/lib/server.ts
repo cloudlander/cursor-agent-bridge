@@ -25,6 +25,7 @@ import { startUpstreamSyncScheduler } from "./upstream-sync.js";
 import { startPluginsUiBackgroundInit } from "./plugins/manager.js";
 import { startToolsMonitor } from "./tools-manager.js";
 import { attachTerminalWebSocket } from "./terminal-ws.js";
+import { startInternalApi, stopInternalApi } from "./internal-api.js";
 
 function acpLauncherLabel(acpArgs: string[]): string {
   const first = acpArgs[0];
@@ -153,6 +154,7 @@ export async function shutdownBridge(
   const exit = opts.exit ?? exitProcess;
   stopAuthTokenKeepalive();
   stopDynamicAppSupervisor();
+  void stopInternalApi();
   const cleanups = servers.flatMap((server) => serverCleanup.get(server) ?? []);
 
   const sessionsClosed = Promise.all(
@@ -318,7 +320,12 @@ async function startSingleServer(opts: BridgeServerOptions): Promise<BridgeHttpS
       setImmediate(() => {
         logListenBanner(opts);
         if (process.env.VITEST !== "true") {
-          startDynamicAppSupervisor(appsDirOf(config));
+          // Apps get the internal API URL and token at launch, so it must be up first.
+          void startInternalApi(config)
+            .catch((err: unknown) => {
+              console.error("[internal-api] failed to start:", err);
+            })
+            .finally(() => startDynamicAppSupervisor(appsDirOf(config)));
           startUpstreamSyncScheduler(config);
           startPluginsUiBackgroundInit(config);
           startToolsMonitor(config);

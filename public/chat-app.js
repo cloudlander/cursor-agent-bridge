@@ -3196,9 +3196,9 @@
   }
 
   /** Thread to copy, move or archive, or null (with a toast) when it cannot be transferred now. */
-  function transferableThread(id, verb) {
+  function transferableThread(id, verb, { allowReadOnly = false } = {}) {
     const t = state.threads.find(x => x.id === id);
-    if (!t || catalogEntry(id)?.readOnly) {
+    if (!t || (!allowReadOnly && catalogEntry(id)?.readOnly)) {
       toast('External sessions are read-only');
       return null;
     }
@@ -3344,23 +3344,66 @@
     }
   }
 
+  /** Save the messages of a read-only API/CLI session as a new editable web chat in `toId` and open it. */
+  async function copyReadOnlySession(id, toId) {
+    if (!(await fetchAndApplySession(id))) throw new Error('Could not load session messages');
+    const src = state.threads.find(x => x.id === id);
+    const messages = (src?.messages || [])
+      .filter(m => !m.streaming)
+      .map(m => JSON.parse(JSON.stringify(m)));
+    if (!messages.length) throw new Error('Nothing to copy yet');
+    const now = Date.now();
+    const thread = {
+      id: uuid(),
+      source: 'web',
+      workspaceId: toId,
+      title: `${threadTitle(src)} (copy)`,
+      pinned: false,
+      createdAt: now,
+      updatedAt: now,
+      model: '',
+      mode: '',
+      accountConfigDir: activeAccountConfigDir() || '',
+      messages,
+    };
+    const r = await apiFetch('/api/chat/threads', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId: toId, threads: [thread], activeId: thread.id }),
+    });
+    if (!r.ok) throw new Error('Could not save the copied chat');
+    const pending = state.workspaceLoads.get(toId);
+    if (pending) await pending.catch(() => undefined);
+    await pullWorkspace(toId);
+    setWorkspaceCollapsed(toId, false);
+    state.activeByWorkspace[toId] = thread.id;
+    await ensureExternalSessionLoaded(thread.id);
+    selectThread(thread.id);
+  }
+
   /** Copy a chat, its uploads and outputs into a workspace (the current one included) and open the copy. */
   async function copyThread(id) {
-    const t = transferableThread(id, 'copying');
+    const t = transferableThread(id, 'copying', { allowReadOnly: true });
     if (!t) return;
+    const readOnly = !!catalogEntry(id)?.readOnly;
     const fromId = t.workspaceId || state.currentWorkspaceId || 'default';
     const target = await promptTransferTarget(fromId, `${threadTitle(t)} (copy)`, {
       title: 'Copy chat to…',
       allowCurrent: true,
+      note: readOnly ? 'The copy is an editable web chat; the original stays read-only.' : '',
     });
     if (!target) return;
     const progress = showOperationProgress({
       title: 'Copying chat…',
-      hint: 'Copying the conversation and its uploaded and downloaded files.',
+      hint: readOnly ? 'Saving the conversation as a web chat.' : 'Copying the conversation and its uploaded and downloaded files.',
     });
     try {
       await withSessionSyncPaused(async () => {
         const toId = await ensureTransferWorkspace(target);
+        if (readOnly) {
+          await copyReadOnlySession(id, toId);
+          return;
+        }
         await flushThreadsToServer(id);
         const r = await apiFetch('/api/chat/copy', {
           method: 'POST',
@@ -6638,11 +6681,12 @@
     const menu = $('chat-menu');
     if (!menu) return;
     const t = activeThread();
-    const unavailable = !t || isReadOnlySession(t.id) || state.streams.has(t.id) || !t.messages.length;
+    const readOnly = !!t && isReadOnlySession(t.id);
+    const unavailable = !t || readOnly || state.streams.has(t.id) || !t.messages.length;
     const inArchive = (t?.workspaceId || state.currentWorkspaceId) === ARCHIVE_WORKSPACE_ID;
     const disabled = {
       export: !t?.messages.length,
-      copy: unavailable,
+      copy: !t || state.streams.has(t.id) || !(t.messages.length || (readOnly && catalogEntry(t.id)?.messageCount)),
       move: unavailable,
       archive: unavailable || inArchive,
     };

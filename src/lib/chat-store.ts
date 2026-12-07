@@ -108,6 +108,8 @@ export type ApiSessionRecord = {
   updatedAt: number;
   model?: string;
   mode?: string;
+  /** Provider of the account that served the call (absent on older records = cursor). */
+  provider?: "cursor" | "claude";
   /** Resolved agent cwd for this API call. Sidebar hint only; not a workspace id. */
   cwd?: string;
   messages: ChatMessage[];
@@ -549,6 +551,26 @@ function webThreadSummary(thread: WebChatThread): ChatSessionSummary {
   };
 }
 
+/** `Provider/model:mode`, same label web chat stores in `ChatMessage.runInfo`. */
+export function formatRunInfo(
+  provider: "cursor" | "claude" | undefined,
+  model: string | undefined,
+  mode: string | undefined,
+): string {
+  const label = provider === "claude" ? "Claude" : "Cursor";
+  return `${label}/${model || "default"}${mode ? `:${mode}` : ""}`;
+}
+
+function withApiRunInfo(record: ApiSessionRecord): ApiSessionRecord {
+  const runInfo = formatRunInfo(record.provider, record.model, record.mode);
+  return {
+    ...record,
+    messages: record.messages.map((m) =>
+      m.role === "assistant" && !m.runInfo ? { ...m, runInfo } : m,
+    ),
+  };
+}
+
 function apiSessionSummary(record: ApiSessionRecord): ChatSessionSummary {
   return {
     id: record.id,
@@ -881,7 +903,7 @@ export async function getChatSession(
   }
 
   const api = (await readApiSessions(config)).find((session) => session.id === id);
-  if (api) return api;
+  if (api) return withApiRunInfo(api);
 
   const discovered = mergeDiscoveredSessions([
     ...(await discoverAgentTranscripts(config)),
@@ -1445,17 +1467,19 @@ export async function recordApiSession(
     apiPath: string;
     model?: string;
     mode?: string;
+    provider?: ApiSessionRecord["provider"];
     messages: Array<{ role: string; content: string }>;
     assistantText: string;
     sessionId?: string;
     cwd?: string;
+    title?: string;
   },
 ): Promise<void> {
   const userMessages = opts.messages.filter(
     (m) => m.role === "user" && m.content.trim(),
   );
   const firstUser = userMessages[0]?.content ?? "";
-  const title = truncateTitle(extractUserQuery(firstUser) || firstUser || opts.apiPath);
+  const title = truncateTitle(opts.title || extractUserQuery(firstUser) || firstUser || opts.apiPath);
   const now = Date.now();
   const messages: ChatMessage[] = [
     ...opts.messages
@@ -1491,6 +1515,7 @@ export async function recordApiSession(
           updatedAt: now,
           model: opts.model ?? existing.model,
           mode: opts.mode ?? existing.mode,
+          provider: opts.provider ?? existing.provider,
           cwd: opts.cwd ?? existing.cwd,
           messages: messages.slice(-MAX_STORED_MESSAGES),
         }
@@ -1504,6 +1529,7 @@ export async function recordApiSession(
           updatedAt: now,
           model: opts.model,
           mode: opts.mode,
+          provider: opts.provider,
           cwd: opts.cwd,
           messages: messages.slice(-MAX_STORED_MESSAGES),
         };

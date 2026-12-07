@@ -767,6 +767,33 @@ describe("per-workspace chat stores", () => {
     expect(other.sessions.filter((s) => s.source === "api").map((s) => s.cwd)).toEqual([researchDir]);
   });
 
+  it("labels API session replies with Provider/model:mode", async () => {
+    const config = makeTmpConfig();
+    await recordApiSession(config, {
+      api: "chat",
+      apiPath: "/v1/chat/completions",
+      model: "sonnet-4",
+      mode: "agent",
+      provider: "claude",
+      messages: [{ role: "user", content: "hi" }],
+      assistantText: "hello",
+      sessionId: "api_runinfo",
+    });
+    await recordApiSession(config, {
+      api: "chat",
+      apiPath: "/v1/chat/completions",
+      messages: [{ role: "user", content: "hi" }],
+      assistantText: "hello",
+      sessionId: "api_runinfo_default",
+      mode: "agent",
+    });
+    const claude = await getChatSession(config, "api_runinfo");
+    expect(claude?.messages?.find((m) => m.role === "assistant")?.runInfo).toBe("Claude/sonnet-4:agent");
+    expect(claude?.messages?.find((m) => m.role === "user")?.runInfo).toBeUndefined();
+    const plain = await getChatSession(config, "api_runinfo_default");
+    expect(plain?.messages?.find((m) => m.role === "assistant")?.runInfo).toBe("Cursor/default:agent");
+  });
+
   it("updates one API session across turns of a tool-calling conversation", async () => {
     const config = makeTmpConfig();
     const sessionId = "api_conversation";

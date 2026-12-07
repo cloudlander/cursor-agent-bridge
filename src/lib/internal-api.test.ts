@@ -1,0 +1,285 @@
+import * as fs from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { writeCatalogEntry } from "./app-catalog.js";
+import { listChatSessions } from "./chat-store.js";
+import type { BridgeConfig } from "./config.js";
+import { appsDirOf } from "./dynamic-apps.js";
+import {
+  createInternalApiHandler,
+  internalApiEnvFor,
+  internalAppToken,
+  startInternalApi,
+  stopInternalApi,
+} from "./internal-api.js";
+import { testBridgeConfig } from "./test-bridge-config.js";
+
+const SECRET = "s".repeat(64);
+let dir: string;
+let config: BridgeConfig;
+let server: http.Server | undefined;
+
+function registerApp(name: string): void {
+  const now = new Date().toISOString();
+  writeCatalogEntry(appsDirOf(config), {
+    name,
+    port: 4000,
+    ttlMs: 45_000,
+    registeredAt: now,
+    heartbeatAt: now,
+    desired: "running",
+  });
+}
+
+async function listen(runAgent?: Parameters<typeof createInternalApiHandler>[2]): Promise<string> {
+  server = http.createServer(createInternalApiHandler(config, SECRET, runAgent));
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+type Resp = { status: number; body: any };
+
+async function call(
+  base: string,
+  method: string,
+  url: string,
+  opts: { app?: string; token?: string; body?: unknown; headers?: Record<string, string> } = {},
+): Promise<Resp> {
+  const app = opts.app ?? "case-copilot";
+  const res = await fetch(`${base}${url}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${opts.token ?? internalAppToken(SECRET, app)}`,
+      "x-bridge-app": app,
+      "content-type": "application/json",
+      ...opts.headers,
+    },
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : undefined };
+}
+
+async function waitFor(base: string, id: string, want: string): Promise<any> {
+  for (let i = 0; i < 100; i++) {
+    const { body } = await call(base, "GET", `/internal/agent/jobs/${id}`);
+    if (body.job.status === want) return body.job;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  throw new Error(`job never reached ${want}`);
+}
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "internal-api-"));
+  config = testBridgeConfig({
+    workspace: dir,
+    sessionsLogPath: path.join(dir, "state", "sessions.log"),
+    chatOnlyWorkspace: false,
+  });
+  registerApp("case-copilot");
+  registerApp("other-app");
+});
+
+afterEach(async () => {
+  await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+  server = undefined;
+  await stopInternalApi();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe("internal api auth", () => {
+  it("rejects missing, wrong, cross-app, browser and unregistered callers", async () => {
+    const base = await listen();
+    expect((await call(base, "GET", "/internal/ping")).status).toBe(200);
+    expect((await call(base, "GET", "/internal/ping", { token: "x".repeat(64) })).status).toBe(401);
+    const crossApp = await call(base, "GET", "/internal/ping", {
+      app: "other-app",
+      token: internalAppToken(SECRET, "case-copilot"),
+    });
+    expect(crossApp.status).toBe(401);
+    expect((await call(base, "GET", "/internal/ping", { headers: { origin: "https://evil.example" } })).status).toBe(401);
+    expect((await call(base, "GET", "/internal/ping", { app: "ghost" })).status).toBe(401);
+    const bare = await fetch(`${base}/internal/ping`);
+    expect(bare.status).toBe(401);
+  });
+});
+
+describe("internal api jobs", () => {
+  it("runs a job and returns the output only on the job resource", async () => {
+    const seen: { mode?: string; chatOnly?: boolean; prompt?: unknown; cwd?: string } = {};
+    const base = await listen({
+      runAgent: async (_c, cwd, chatOnly, args, _t, prompt) => {
+        seen.cwd = cwd;
+        seen.chatOnly = chatOnly;
+        seen.prompt = prompt;
+        seen.mode = args[args.indexOf("--mode") + 1];
+        return { code: 0, stdout: "hello", stderr: "" };
+      },
+    });
+    const created = await call(base, "POST", "/internal/agent/jobs", {
+      body: { prompt: "analyze", mode: "plan", model: "m1" },
+    });
+    expect(created.status).toBe(202);
+    expect(created.body.job.output).toBeUndefined();
+    const job = await waitFor(base, created.body.jobId, "done");
+    expect(job.output).toBe("hello");
+    expect(job.model).toBe("m1");
+    expect(seen).toMatchObject({ mode: "plan", chatOnly: false, prompt: "analyze", cwd: path.resolve(dir) });
+    const list = await call(base, "GET", "/internal/agent/jobs");
+    expect(list.body.jobs[0].output).toBeUndefined();
+  });
+
+  it("records the job as a read-only chat session", async () => {
+    const base = await listen({ runAgent: async () => ({ code: 0, stdout: "report", stderr: "" }) });
+    const created = await call(base, "POST", "/internal/agent/jobs", {
+      body: { prompt: "analyze case", title: "Case 1182943" },
+    });
+    await waitFor(base, created.body.jobId, "done");
+    let found: any;
+    for (let i = 0; i < 100 && !found; i++) {
+      const { sessions } = await listChatSessions(config);
+      found = sessions.find((s) => s.id === `api_internal_${created.body.jobId}` && s.messageCount === 2);
+      if (!found) await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(found).toMatchObject({ source: "api", title: "case-copilot: Case 1182943", readOnly: true });
+  });
+
+  it("reports an agent failure", async () => {
+    const base = await listen({ runAgent: async () => ({ code: 2, stdout: "", stderr: "boom\n" }) });
+    const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x" } });
+    const job = await waitFor(base, created.body.jobId, "failed");
+    expect(job.error).toEqual({ code: "agent_failed", message: "boom" });
+  });
+
+  it("validates the request", async () => {
+    const base = await listen();
+    expect((await call(base, "POST", "/internal/agent/jobs", { body: { prompt: " " } })).status).toBe(400);
+    expect((await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x", mode: "yolo" } })).status).toBe(400);
+    const ws = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x", workspace: "nope" } });
+    expect(ws.status).toBe(404);
+    const acct = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x", account: "gone" } });
+    expect(acct.status).toBe(409);
+    const bad = await fetch(`${base}/internal/agent/jobs`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${internalAppToken(SECRET, "case-copilot")}`, "x-bridge-app": "case-copilot" },
+      body: "{",
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  it("keeps jobs private to their app", async () => {
+    const base = await listen({ runAgent: async () => ({ code: 0, stdout: "ok", stderr: "" }) });
+    const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x" } });
+    const other = await call(base, "GET", `/internal/agent/jobs/${created.body.jobId}`, { app: "other-app" });
+    expect(other.status).toBe(404);
+    const otherCancel = await call(base, "DELETE", `/internal/agent/jobs/${created.body.jobId}`, { app: "other-app" });
+    expect(otherCancel.status).toBe(404);
+    expect((await call(base, "GET", "/internal/agent/jobs", { app: "other-app" })).body.jobs).toEqual([]);
+  });
+
+  it("cancels a running job", async () => {
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => (started = resolve));
+    const base = await listen({
+      runAgent: (_c, _w, _o, _a, _t, _p, _d, signal) =>
+        new Promise((_resolve, reject) => {
+          started();
+          signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    });
+    const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x" } });
+    await running;
+    const del = await call(base, "DELETE", `/internal/agent/jobs/${created.body.jobId}`);
+    expect(del.body).toEqual({ cancelled: true });
+    const job = await waitFor(base, created.body.jobId, "cancelled");
+    expect(job.endedAt).toBeTypeOf("number");
+    const again = await call(base, "DELETE", `/internal/agent/jobs/${created.body.jobId}`);
+    expect(again.body).toEqual({ cancelled: false });
+  });
+
+  it("runs isolated jobs in a temp dir that is not the workspace", async () => {
+    let cwd = "";
+    let chatOnly = false;
+    const base = await listen({
+      runAgent: async (_c, workspaceDir, isolated) => {
+        cwd = workspaceDir;
+        chatOnly = isolated;
+        return { code: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x", isolated: true } });
+    await waitFor(base, created.body.jobId, "done");
+    expect(chatOnly).toBe(true);
+    expect(cwd).not.toBe(path.resolve(dir));
+    expect(created.body.job.workspaceId).toBeUndefined();
+  });
+
+  it("streams status and done events", async () => {
+    const base = await listen({ runAgent: async () => ({ code: 0, stdout: "streamed", stderr: "" }) });
+    const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x" } });
+    const res = await fetch(`${base}/internal/agent/jobs/${created.body.jobId}/events`, {
+      headers: { authorization: `Bearer ${internalAppToken(SECRET, "case-copilot")}`, "x-bridge-app": "case-copilot" },
+    });
+    const text = await res.text();
+    expect(text).toContain("event: done");
+    expect(text).toContain('"output":"streamed"');
+  });
+});
+
+describe("internal api tools", () => {
+  it("lists MCP servers and skills and rejects an unknown account", async () => {
+    const base = await listen();
+    const ok = await call(base, "GET", "/internal/agent/tools");
+    expect(ok.status).toBe(200);
+    expect(Array.isArray(ok.body.skills)).toBe(true);
+    for (const m of ok.body.mcp) {
+      expect(m).toEqual({ name: expect.any(String), status: expect.any(String), enabled: expect.any(Boolean) });
+    }
+    const unknown = await call(base, "GET", "/internal/agent/tools?account=nope");
+    expect(unknown.status).toBe(409);
+    expect(unknown.body.error.code).toBe("account_unavailable");
+  });
+});
+
+describe("internal api workspaces", () => {
+  it("creates a named workspace once and finds it again", async () => {
+    const base = await listen({ runAgent: async () => ({ code: 0, stdout: "ok", stderr: "" }) });
+    const first = await call(base, "POST", "/internal/workspaces/ensure", { body: { name: "cases" } });
+    expect(first.status).toBe(201);
+    const second = await call(base, "POST", "/internal/workspaces/ensure", { body: { name: "CASES" } });
+    expect(second.status).toBe(200);
+    expect(second.body).toMatchObject({ id: first.body.id, created: false });
+    const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x", workspace: "cases" } });
+    expect(created.body.job.workspaceId).toBe(first.body.id);
+  });
+});
+
+describe("internal api startup", () => {
+  it("binds loopback, persists a private secret and hands apps their own token", async () => {
+    expect(internalApiEnvFor("case-copilot")).toEqual({});
+    const handle = await startInternalApi(config);
+    const env = internalApiEnvFor("case-copilot");
+    expect(env.BRIDGE_INTERNAL_URL).toBe(`http://127.0.0.1:${handle.port}`);
+    expect(env.BRIDGE_APP_NAME).toBe("case-copilot");
+    expect(env.BRIDGE_INTERNAL_TOKEN).not.toBe(internalApiEnvFor("other-app").BRIDGE_INTERNAL_TOKEN);
+
+    const stateFile = path.join(dir, "state", "internal-api.json");
+    expect(fs.statSync(stateFile).mode & 0o777).toBe(0o600);
+    const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    expect(state.port).toBe(handle.port);
+
+    const res = await fetch(`${env.BRIDGE_INTERNAL_URL}/internal/ping`, {
+      headers: { authorization: `Bearer ${env.BRIDGE_INTERNAL_TOKEN}`, "x-bridge-app": "case-copilot" },
+    });
+    expect(res.status).toBe(200);
+
+    await stopInternalApi();
+    const again = await startInternalApi(config);
+    expect(internalApiEnvFor("case-copilot").BRIDGE_INTERNAL_TOKEN).toBe(env.BRIDGE_INTERNAL_TOKEN);
+    expect(again.port).toBeGreaterThan(0);
+  });
+});

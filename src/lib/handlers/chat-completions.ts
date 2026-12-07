@@ -139,6 +139,7 @@ function maybeRecordProxyChatSession(
   model?: string,
   mode?: CursorExecutionMode,
   cwd?: string,
+  configDir?: string,
 ): void {
   if (pathname === "/api/agent/chat" || !assistantText.trim()) return;
   void recordApiSession(config, {
@@ -150,6 +151,7 @@ function maybeRecordProxyChatSession(
     assistantText,
     sessionId: apiConversationSessionId(ownerKey, pathname, trafficMessages),
     cwd,
+    provider: providerIdForConfigDir(configDir),
   }).catch(() => undefined);
 }
 
@@ -706,6 +708,9 @@ export async function handleChatCompletions(
         trafficMessages,
         replyText,
         displayModel ?? cursorModel,
+        undefined,
+        undefined,
+        configDir,
       );
     } catch (error) {
       reportRequestError(configDir, Date.now() - startedAt);
@@ -1232,6 +1237,7 @@ export async function handleChatCompletions(
             displayModel ?? cursorModel,
             mode,
             workspaceDir,
+            configDir,
           );
           const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));
           const completionTokens = Math.max(
@@ -1319,6 +1325,7 @@ export async function handleChatCompletions(
           displayModel ?? cursorModel,
           mode,
           workspaceDir,
+          configDir,
         );
         const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));
         const completionTokens = Math.max(
@@ -1480,6 +1487,7 @@ export async function handleChatCompletions(
     displayModel ?? cursorModel,
     mode,
     workspaceDir,
+    configDir,
   );
 
   const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));

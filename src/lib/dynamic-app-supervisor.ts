@@ -16,6 +16,7 @@ import {
   type CatalogEntry,
 } from "./app-catalog.js";
 import { json } from "./http.js";
+import { internalApiEnvFor } from "./internal-api.js";
 
 const DEFAULT_INTERVAL_MS = 5_000;
 const DEFAULT_STARTUP_GRACE_MS = 8_000;
@@ -141,7 +142,7 @@ function spawnLaunch(appsDir: string, entry: CatalogEntry): void {
   try {
     child = spawn(launch.command, launch.args, {
       cwd: launch.cwd,
-      env: process.env,
+      env: { ...process.env, ...internalApiEnvFor(entry.name) },
       detached: true,
       stdio: ["ignore", logFd, logFd],
     });
@@ -158,6 +159,11 @@ function spawnLaunch(appsDir: string, entry: CatalogEntry): void {
   slot.child = child;
   slot.pid = child.pid;
   slot.holdUntil = Date.now() + startupGraceMs;
+  // Apps are detached and outlive the bridge; a later bridge process needs the pid to stop or replace them.
+  if (child.pid) {
+    const stored = readCatalogEntry(appsDir, entry.name);
+    if (stored) writeCatalogEntry(appsDir, { ...stored, pid: child.pid });
+  }
   child.once("exit", (code) => {
     if (slot.child === child) {
       slot.child = undefined;
