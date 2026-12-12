@@ -1247,12 +1247,39 @@
     if (gen?.threadId && gen.workspaceId) state.generationWorkspaces.set(gen.threadId, gen.workspaceId);
   }
 
-  function workspaceBusy(id) {
-    for (const threadId of state.streams.keys()) {
-      const thread = state.threads.find(t => t.id === threadId);
-      if (thread?.workspaceId === id || state.generationWorkspaces.get(threadId) === id) return true;
+  const BUSY_TITLES = { generating: 'Generating…', reviewing: 'Reviewing…' };
+
+  /** 'generating' while a reply streams, 'reviewing' while a review of one of its replies runs, else null. */
+  function threadBusyKind(threadId) {
+    if (state.streams.has(threadId)) return 'generating';
+    for (const meta of reviewPending.values()) if (meta.threadId === threadId) return 'reviewing';
+    return null;
+  }
+
+  function threadWorkspaceId(threadId) {
+    return state.threads.find(t => t.id === threadId)?.workspaceId
+      || state.generationWorkspaces.get(threadId)
+      || state.sessionCatalog.find(s => s.id === threadId)?.workspaceId;
+  }
+
+  /** Busiest kind among the given thread ids; generating wins over reviewing. */
+  function aggregateBusyKind(threadIds) {
+    let kind = null;
+    for (const id of threadIds) {
+      const k = threadBusyKind(id);
+      if (k === 'generating') return k;
+      if (k) kind = k;
     }
-    return false;
+    return kind;
+  }
+
+  function workspaceBusyKind(id) {
+    const ids = [...state.streams.keys(), ...[...reviewPending.values()].map(meta => meta.threadId)];
+    return aggregateBusyKind(ids.filter(threadId => threadWorkspaceId(threadId) === id));
+  }
+
+  function busyDotClass(kind, extra) {
+    return 'chat-thread-busy' + (kind === 'reviewing' ? ' reviewing' : '') + (extra ? ' ' + extra : '');
   }
 
   function sessionsForWorkspace(id) {
@@ -2211,7 +2238,7 @@
       anyMatch = true;
       const collapsed = isWorkspaceCollapsed(ws.id);
       const count = loaded ? sessions.length : null;
-      const busy = workspaceBusy(ws.id);
+      const busy = workspaceBusyKind(ws.id);
       const workspaceTitle = ws.name && ws.name !== ws.id ? `${ws.id}\n${ws.name}` : ws.id;
       const nameBtn = el('button', {
         type: 'button',
@@ -2262,8 +2289,8 @@
         }, collapsed ? '▶' : '▼'),
         busy && collapsed ? el('button', {
           type: 'button',
-          class: 'chat-thread-busy chat-fold-busy',
-          title: 'Generating…',
+          class: busyDotClass(busy, 'chat-fold-busy'),
+          title: BUSY_TITLES[busy],
           onclick: e => { e.stopPropagation(); void expandWorkspace(ws.id); },
         }) : null,
         nameBtn,
@@ -2294,7 +2321,7 @@
             const items = groups.get(label);
             if (!items) continue;
             const groupCollapsed = isGroupCollapsed(ws.id, label);
-            const groupBusy = items.some(s => state.streams.has(s.id));
+            const groupBusy = aggregateBusyKind(items.map(s => s.id));
             body.push(el('li', {
               class: `chat-group-row${groupBusy && groupCollapsed ? ' generating' : ''}`,
               'data-group-key': groupKey(ws.id, label),
@@ -2309,8 +2336,8 @@
               }, groupCollapsed ? '▶' : '▼'),
               groupBusy && groupCollapsed ? el('button', {
                 type: 'button',
-                class: 'chat-thread-busy chat-fold-busy',
-                title: 'Generating…',
+                class: busyDotClass(groupBusy, 'chat-fold-busy'),
+                title: BUSY_TITLES[groupBusy],
                 onclick: e => {
                   e.stopPropagation();
                   delete state.folds.groups[groupKey(ws.id, label)];
@@ -3523,39 +3550,47 @@
     if (!list) return;
     list.querySelectorAll('.chat-thread-item[data-thread-id]').forEach(item => {
       const id = item.getAttribute('data-thread-id');
-      const busy = id && state.streams.has(id);
+      const busy = id ? threadBusyKind(id) : null;
       item.classList.toggle('generating', !!busy);
       let dot = item.querySelector(':scope > .chat-thread-busy');
       if (busy && !dot) {
-        dot = el('span', { class: 'chat-thread-busy', title: 'Generating…' });
+        dot = el('span', {});
         item.insertBefore(dot, item.firstChild);
       } else if (!busy && dot) {
         dot.remove();
+        dot = null;
+      }
+      if (dot) {
+        dot.className = busyDotClass(busy);
+        dot.title = BUSY_TITLES[busy];
       }
     });
     list.querySelectorAll('.chat-workspace-row[data-workspace-id]').forEach(row => {
       const id = row.getAttribute('data-workspace-id');
       const collapsed = row.getAttribute('data-collapsed') === '1';
-      const busy = !!(collapsed && id && workspaceBusy(id));
-      row.classList.toggle('generating', busy);
+      const busy = collapsed && id ? workspaceBusyKind(id) : null;
+      row.classList.toggle('generating', !!busy);
       let dot = row.querySelector('.chat-fold-busy');
       if (busy && !dot) {
         dot = el('button', {
           type: 'button',
-          class: 'chat-thread-busy chat-fold-busy',
-          title: 'Generating…',
           onclick: e => { e.stopPropagation(); void expandWorkspace(id); },
         });
         row.querySelector('.chat-workspace-name')?.before(dot);
       } else if (!busy && dot) {
         dot.remove();
+        dot = null;
+      }
+      if (dot) {
+        dot.className = busyDotClass(busy, 'chat-fold-busy');
+        dot.title = BUSY_TITLES[busy];
       }
     });
   }
 
   function buildThreadItem(s) {
     const title = el('span', { class: 'chat-thread-item-title' }, ...highlightedText(threadTitle(s.id), state.searchQuery.trim()));
-    const busy = state.streams.has(s.id);
+    const busy = threadBusyKind(s.id);
     const readOnly = !!s.readOnly;
     const sourceBadge = el('span', {
       class: `chat-thread-source chat-thread-source-${s.source}`,
@@ -3566,7 +3601,7 @@
       'data-thread-id': s.id,
       onclick: () => selectThread(s.id),
     },
-      busy ? el('span', { class: 'chat-thread-busy', title: 'Generating…' }) : null,
+      busy ? el('span', { class: busyDotClass(busy), title: BUSY_TITLES[busy] }) : null,
       sourceBadge,
       title,
       readOnly ? null : el('span', { class: 'chat-thread-actions' },
@@ -3778,8 +3813,9 @@
   // ---- Review: a second model scores a reply; the result is stored on the message as `reviews` ----
 
   /**
-   * Reviews running on the server: "threadId\nmessageTs" -> job id. Rebuilt from
-   * GET /api/agent/reviews, so a reloaded page picks up reviews it did not start.
+   * Reviews running on the server: job id -> { threadId, ts, content } of the reviewed reply.
+   * Rebuilt from GET /api/agent/reviews, so a reloaded page picks up reviews it did not start.
+   * A reply's `ts` can change when the thread is re-synced from the server, so the text is matched too.
    */
   const reviewPending = new Map();
   /** Expanded/collapsed state of review cards, kept across re-renders. */
@@ -3790,8 +3826,17 @@
   let reviewPollTimer = null;
   let reviewPollBusy = false;
 
-  function reviewKey(threadId, m) {
-    return `${threadId}\n${m.ts ?? ''}`;
+  /** Job id of the running review for this reply, or null. */
+  function reviewJobFor(thread, m) {
+    for (const [jobId, meta] of reviewPending) {
+      if (meta.threadId !== thread.id) continue;
+      const replies = thread.messages.filter(x => x.role === 'assistant');
+      const byTs = meta.ts !== undefined && replies.some(x => x.ts === meta.ts);
+      if (byTs ? m.ts === meta.ts : (meta.content ? replies.filter(x => x.content?.trim() === meta.content).pop() === m : m.ts === meta.ts)) {
+        return jobId;
+      }
+    }
+    return null;
   }
 
   const REVIEW_VERDICTS = {
@@ -3827,8 +3872,7 @@
   }
 
   async function reviewReply(thread, m, idx) {
-    const key = reviewKey(thread.id, m);
-    if (reviewPending.has(key) || !m.content?.trim()) return;
+    if (reviewJobFor(thread, m) || !m.content?.trim()) return;
     const workspaceId = reviewWorkspaceId(thread);
     const payload = {
       workspaceId,
@@ -3848,7 +3892,8 @@
         const data = await r.json().catch(() => ({}));
         if (r.ok) {
           // The server runs it from here on; closing or reloading the page does not stop it.
-          reviewPending.set(key, data.jobId);
+          reviewPending.set(data.jobId, { threadId: thread.id, ts: m.ts, content: m.content.trim() });
+          renderThreadList();
           startReviewPolling();
           return;
         }
@@ -3868,8 +3913,7 @@
   }
 
   async function cancelReview(thread, m) {
-    const key = reviewKey(thread.id, m);
-    const jobId = reviewPending.get(key);
+    const jobId = reviewJobFor(thread, m);
     if (!jobId) return;
     try {
       await apiFetch(`/api/agent/reviews/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
@@ -3877,8 +3921,9 @@
       toast('Could not cancel the review');
       return;
     }
-    reviewPending.delete(key);
+    reviewPending.delete(jobId);
     renderMessages();
+    renderThreadList();
   }
 
   /** Copy reviews the server stored onto the loaded copy of the thread (a full resync would drop local edits). */
@@ -3891,7 +3936,8 @@
     let changed = false;
     for (const sm of session?.messages || []) {
       if (sm.role !== 'assistant' || !sm.reviews?.length) continue;
-      const lm = thread.messages.find(x => x.role === 'assistant' && x.ts === sm.ts && x.content?.trim() === sm.content?.trim());
+      const same = thread.messages.filter(x => x.role === 'assistant' && x.content?.trim() === sm.content?.trim());
+      const lm = same.find(x => x.ts === sm.ts) ?? same[same.length - 1];
       if (lm && (lm.reviews?.length || 0) !== sm.reviews.length) {
         lm.reviews = sm.reviews;
         changed = true;
@@ -3932,11 +3978,10 @@
       const running = new Set();
       let changed = false;
       for (const job of jobs) {
-        const key = `${job.threadId}\n${job.messageTs ?? ''}`;
         if (job.status === 'running') {
           running.add(job.id);
-          if (job.threadId && reviewPending.get(key) !== job.id) {
-            reviewPending.set(key, job.id);
+          if (job.threadId && !reviewPending.has(job.id)) {
+            reviewPending.set(job.id, { threadId: job.threadId, ts: job.messageTs });
             changed = true;
           }
           continue;
@@ -3948,16 +3993,19 @@
           continue; // try again on the next poll
         }
         reviewJobsHandled.add(job.id);
-        if (reviewPending.delete(key)) changed = true;
+        if (reviewPending.delete(job.id)) changed = true;
       }
       // A job missing from the list (server restarted, or it expired) is no longer running.
-      for (const [key, id] of reviewPending) {
+      for (const id of [...reviewPending.keys()]) {
         if (!running.has(id) && !jobs.some(j => j.id === id)) {
-          reviewPending.delete(key);
+          reviewPending.delete(id);
           changed = true;
         }
       }
-      if (changed) renderMessages();
+      if (changed) {
+        renderMessages();
+        renderThreadList();
+      }
     } catch {
       /* the next poll retries */
     } finally {
@@ -4273,7 +4321,7 @@
     const wrap = el('div', { class: 'chat-review' });
     const runs = m.reviews || [];
     runs.forEach((run, k) => wrap.appendChild(buildReviewCard(m, thread, run, k === runs.length - 1, k)));
-    if (reviewPending.has(reviewKey(thread.id, m))) {
+    if (reviewJobFor(thread, m)) {
       wrap.appendChild(el('div', { class: 'chat-review-card chat-review-pending' },
         el('span', {}, 'Reviewing… (keeps running if you leave the page)'),
         isReadOnlySession(thread.id) ? null : actionBtn('Cancel', 'Stop this review', () => void cancelReview(thread, m))));
@@ -4919,7 +4967,7 @@
     }
     if (!isUser && m.content && !m.streaming && !m.error && !busy && !isReadOnlySession(thread.id)) {
       actions.appendChild(actionBtn(
-        reviewPending.has(reviewKey(thread.id, m)) ? 'Reviewing…' : 'Review',
+        reviewJobFor(thread, m) ? 'Reviewing…' : 'Review',
         'Ask the reviewer model to score this reply (reference only)',
         e => {
           e.currentTarget.disabled = true;

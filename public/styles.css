@@ -2951,6 +2951,7 @@ body.chat-right-panel-dragging * {
   width: 8px; height: 8px; border-radius: 50%; background: var(--blue); flex-shrink: 0;
   animation: chat-pulse 1.1s ease-in-out infinite;
 }
+.chat-thread-busy.reviewing { background: var(--purple); }
 .chat-thread-source {
   flex-shrink: 0;
   font-size: 9px;
