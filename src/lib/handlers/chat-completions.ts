@@ -1022,7 +1022,7 @@ export async function handleChatCompletions(
     let agentSignal: AbortSignal;
     let webSyncMessages: WebThreadSyncMessage[] = [];
     if (webThreadId) {
-      // Compare threads: the prompt omits unpicked options (or all replies on a compare turn),
+      // Regenerate threads: the prompt omits unpicked options,
       // while the stored thread keeps the full history including every option.
       const hasStore = Array.isArray(body.storeMessages);
       const compare = body.compare === true && hasStore;

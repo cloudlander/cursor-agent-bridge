@@ -1018,7 +1018,7 @@
     return !!thread && state.streams.has(thread.id);
   }
 
-  /** Compare groups: runs of consecutive candidate replies to one prompt. */
+  /** Option groups: runs of consecutive candidate replies to one prompt. */
   function candidateGroups(thread) {
     const groups = [];
     let cur = null;
@@ -1033,7 +1033,7 @@
     return groups;
   }
 
-  /** Compare mode: a group that has no picked option yet blocks sending. */
+  /** Regenerate options: a group that has no picked option yet blocks sending. */
   function hasPendingPick(thread = activeThread()) {
     return candidateGroups(thread).some(g => !g.some(m => m.picked));
   }
@@ -1054,7 +1054,7 @@
     return !!m.candidate && !m.picked;
   }
 
-  /** True when `m` is the final message once unpicked Compare options are ignored (a picked option may precede dimmed ones). */
+  /** True when `m` is the final message once unpicked options are ignored (a picked option may precede dimmed ones). */
   function isLastLiveReply(thread, m) {
     for (let i = thread.messages.length - 1; i >= 0; i--) {
       if (!isUnpickedCandidate(thread.messages[i])) return thread.messages[i] === m;
@@ -3982,7 +3982,7 @@
     saveReviewChange(thread);
   }
 
-  /** A reply can be rewritten while no later prompt exists (it, or its Compare group, answers the latest prompt). */
+  /** A reply can be rewritten while no later prompt exists (it, or its option group, answers the latest prompt). */
   function canRewriteReply(thread, m) {
     if (isReadOnlySession(thread.id) || isBusy(thread) || m.streaming || m.error) return false;
     const idx = thread.messages.indexOf(m);
@@ -4013,7 +4013,7 @@
     return lines.join('\n');
   }
 
-  /** Ask the original model for a revised reply as a new Compare option; the reviewed reply stays as the other option. */
+  /** Ask the original model for a revised reply as a new option; the reviewed reply stays as the other option. */
   function rewriteReply(thread, m, run) {
     if (!run.review || !canRewriteReply(thread, m)) return;
     if (!activeAccountConfigDir()) {
@@ -4929,16 +4929,13 @@
     }
     const isLast = i === thread.messages.length - 1;
     if (!isUser && isLast && !m.streaming && !busy && !isReadOnlySession(thread.id)) {
-      if (!m.candidate && !hasPendingPick(thread)) {
-        actions.appendChild(actionBtn('Regenerate', 'Regenerate response', regenerateReply));
-      }
-      if (m.candidate || !m.error) {
-        actions.appendChild(actionBtn(
-          'Compare',
-          'Ask again with your prompts only (no previous replies) and compare the answers',
-          compareReply,
-        ));
-      }
+      actions.appendChild(actionBtn(
+        'Regenerate',
+        m.error && !m.candidate
+          ? 'Regenerate response'
+          : 'Regenerate (keeps the previous reply as an option to pick or delete)',
+        regenerateReply,
+      ));
     }
     if (!isUser && !m.streaming && !m.error && !busy && !isReadOnlySession(thread.id)
       && !isUnpickedCandidate(m) && !hasPendingPick(thread) && isLastLiveReply(thread, m)) {
@@ -5702,7 +5699,7 @@
     return payload;
   }
 
-  /** Compare turn: prompt = user messages only; `storeMessages` keeps the full history and candidates server-side. */
+  /** Regenerate turn (`opts.compare`): `storeMessages` keeps the full history and candidates server-side. */
   function buildPayload(thread, opts = {}) {
     const cfg = state.config || {};
     const stored = thread.messages.filter(m => !m.streaming && !m.error && messageHasPayload(m));
@@ -5713,7 +5710,7 @@
       model: thread.model || cfg.defaultModel,
       mode: effectiveThreadMode(thread),
       stream: true,
-      messages: (opts.compare ? sendable.filter(m => m.role === 'user') : sendable).map(mapMessageForApi),
+      messages: sendable.map(mapMessageForApi),
     };
     if (opts.rewrite) {
       // Prompt = history up to the latest prompt, the reviewed reply, then the review feedback; `storeMessages` omits the feedback.
@@ -6515,6 +6512,7 @@
     void startAssistant(thread);
   }
 
+  /** Re-ask with the full history minus this prompt's unpicked options; the previous reply stays as an option until one is picked. */
   function regenerateReply() {
     const thread = activeThread();
     if (!thread || isBusy(thread)) return;
@@ -6528,29 +6526,15 @@
     }
     ensureThreadAccountConfigDir(thread);
     const last = thread.messages[thread.messages.length - 1];
-    if (last?.role !== 'assistant') return;
-    thread.messages.pop();
-    if (thread.messages[thread.messages.length - 1]?.role !== 'user') return;
-    void startAssistant(thread);
-  }
-
-  /** Re-ask with user prompts only (no earlier replies) and keep the answers side by side until one is picked. */
-  function compareReply() {
-    const thread = activeThread();
-    if (!thread || isBusy(thread)) return;
-    if (isReadOnlySession(thread.id)) {
-      toast('This session is read-only');
-      return;
-    }
-    if (!activeAccountConfigDir()) {
-      toast('No Cursor account — sign in from the dashboard');
-      return;
-    }
-    ensureThreadAccountConfigDir(thread);
-    const last = thread.messages[thread.messages.length - 1];
     if (last?.role !== 'assistant' || last.streaming) return;
-    if (last.error && last.candidate) thread.messages.pop(); // retry a failed option
-    else if (last.error) return;
+    if (last.error && !last.candidate) {
+      // A plain failed reply has nothing worth keeping: drop it and retry.
+      thread.messages.pop();
+      if (thread.messages[thread.messages.length - 1]?.role !== 'user') return;
+      void startAssistant(thread);
+      return;
+    }
+    if (last.error) thread.messages.pop(); // retry a failed option
     else last.candidate = true;
     // Another option reopens the choice for this group.
     for (const g of candidateGroups(thread)) {

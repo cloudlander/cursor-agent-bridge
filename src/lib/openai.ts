@@ -8,7 +8,7 @@ export type OpenAiChatCompletionRequest = {
   runInfo?: string;
   /** Web chat workspace id. Ignored on `/v1` requests. */
   workspaceId?: string;
-  /** Web chat only: `storeMessages` is the full history to persist (all compare options); `compare` makes `messages` user prompts alone. */
+  /** Web chat only: `storeMessages` is the full history to persist (all regenerate options); `compare` adds a candidate placeholder for the reply being regenerated. */
   compare?: boolean;
   storeMessages?: any[];
   messages: any[];
