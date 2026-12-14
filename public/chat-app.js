@@ -3406,6 +3406,59 @@
     state.activeByWorkspace[toId] = thread.id;
     await ensureExternalSessionLoaded(thread.id);
     selectThread(thread.id);
+    return thread.id;
+  }
+
+  let readOnlyActionBusy = false;
+
+  /**
+   * Review or Regenerate on a read-only API/CLI/job session: copy it into the current workspace as an
+   * editable web chat, open the copy, then run the action there with the current account and model setup.
+   * `idx` is the message the user clicked (ignored for Regenerate, which always targets the last reply).
+   */
+  async function runOnReadOnlyCopy(source, idx, action) {
+    if (readOnlyActionBusy) {
+      renderMessages();
+      return;
+    }
+    if (!activeAccountConfigDir()) {
+      toast('No Cursor account — sign in from the dashboard');
+      renderMessages();
+      return;
+    }
+    const clicked = idx == null ? null : source.messages[idx];
+    const toId = state.currentWorkspaceId || 'default';
+    readOnlyActionBusy = true;
+    const progress = showOperationProgress({
+      title: action === 'review' ? 'Copying session for review…' : 'Copying session to regenerate…',
+      hint: 'Saving the conversation as an editable web chat in the current workspace.',
+    });
+    let copyId = null;
+    try {
+      await withSessionSyncPaused(async () => {
+        copyId = await copyReadOnlySession(source.id, toId);
+      });
+    } catch (e) {
+      toast(e.message || 'Copy failed');
+      renderAll();
+      return;
+    } finally {
+      progress.close();
+      readOnlyActionBusy = false;
+    }
+    const copy = state.threads.find(t => t.id === copyId);
+    if (!copy || state.activeId !== copyId) return;
+    if (action === 'regenerate') {
+      regenerateReply();
+      return;
+    }
+    const target = clicked && [...copy.messages].reverse().find(m =>
+      m.role === 'assistant' && m.content === clicked.content && (m.ts === clicked.ts || !clicked.ts));
+    if (!target) {
+      toast('Could not find the reply in the copied chat');
+      return;
+    }
+    await reviewReply(copy, target, copy.messages.indexOf(target));
   }
 
   /** Copy a chat, its uploads and outputs into a workspace (the current one included) and open the copy. */
@@ -4965,24 +5018,30 @@
         flash(e.currentTarget, (await copyText(m.content)) ? 'Copied' : 'Failed');
       }));
     }
-    if (!isUser && m.content && !m.streaming && !m.error && !busy && !isReadOnlySession(thread.id)) {
+    const readOnlyThread = isReadOnlySession(thread.id);
+    if (!isUser && m.content && !m.streaming && !m.error && !busy) {
       actions.appendChild(actionBtn(
         reviewJobFor(thread, m) ? 'Reviewing…' : 'Review',
-        'Ask the reviewer model to score this reply (reference only)',
+        readOnlyThread
+          ? 'Copy this read-only session to the current workspace and review the reply there'
+          : 'Ask the reviewer model to score this reply (reference only)',
         e => {
           e.currentTarget.disabled = true;
-          void reviewReply(thread, m, i);
+          if (readOnlyThread) void runOnReadOnlyCopy(thread, i, 'review');
+          else void reviewReply(thread, m, i);
         },
       ));
     }
     const isLast = i === thread.messages.length - 1;
-    if (!isUser && isLast && !m.streaming && !busy && !isReadOnlySession(thread.id)) {
+    if (!isUser && isLast && !m.streaming && !busy) {
       actions.appendChild(actionBtn(
         'Regenerate',
-        m.error && !m.candidate
-          ? 'Regenerate response'
-          : 'Regenerate (keeps the previous reply as an option to pick or delete)',
-        regenerateReply,
+        readOnlyThread
+          ? 'Copy this read-only session to the current workspace and regenerate the reply there'
+          : m.error && !m.candidate
+            ? 'Regenerate response'
+            : 'Regenerate (keeps the previous reply as an option to pick or delete)',
+        readOnlyThread ? () => void runOnReadOnlyCopy(thread, i, 'regenerate') : regenerateReply,
       ));
     }
     if (!isUser && !m.streaming && !m.error && !busy && !isReadOnlySession(thread.id)
