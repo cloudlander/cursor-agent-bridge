@@ -1297,8 +1297,11 @@
     state.sessionCatalog = state.sessionCatalog.filter(s => s.workspaceId !== id).concat(sessions, localOnly);
     const incoming = Array.isArray(data.threads) ? data.threads : [];
     const incomingIds = new Set(incoming.map(t => t.id));
+    // Read-only API/CLI sessions are never in `data.threads`; their messages are fetched on demand, so keep them loaded.
+    const readOnlyIds = new Set(sessions.filter(s => s.readOnly).map(s => s.id));
     state.threads = state.threads.filter(t =>
-      t.workspaceId !== id || incomingIds.has(t.id) || state.dirtyThreadIds.has(t.id) || state.streams.has(t.id),
+      t.workspaceId !== id || incomingIds.has(t.id) || readOnlyIds.has(t.id)
+        || state.dirtyThreadIds.has(t.id) || state.streams.has(t.id),
     );
     for (const raw of incoming) {
       if (state.streams.has(raw.id) || state.dirtyThreadIds.has(raw.id)) {
