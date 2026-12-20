@@ -109,7 +109,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 
 function sendError(res: http.ServerResponse, err: unknown): void {
   if (err instanceof ApiError) {
-    json(res, err.status, { error: err.message });
+    json(res, err.status, { ...err.extra, error: err.message });
     return;
   }
   const msg = err instanceof Error ? err.message : String(err);
@@ -216,11 +216,18 @@ export async function handlePluginApi(
     }
 
     if (req.method === "POST" && pathname === "/api/plugins/install") {
-      const body = (await readJsonBody(req)) as { marketplaceId?: string; name?: string };
+      const body = (await readJsonBody(req)) as {
+        marketplaceId?: string;
+        name?: string;
+        instanceName?: string;
+      };
       const plugin = await installPlugin(
         config,
         String(body.marketplaceId ?? ""),
         String(body.name ?? ""),
+        typeof body.instanceName === "string" && body.instanceName.trim()
+          ? { instanceName: body.instanceName.trim() }
+          : {},
       );
       return json(res, 201, {
         plugin: { ...plugin, config: undefined },

@@ -13,6 +13,17 @@ export type PluginContents = {
   hasHooks: boolean;
   /** `${env:NAME}` style variables referenced by the plugin's MCP configuration. */
   variables: string[];
+  /** Settings declared by `userConfig` in plugin.json (key = env var name). */
+  configFields: ConfigField[];
+};
+
+export type ConfigField = {
+  name: string;
+  title?: string;
+  description?: string;
+  required?: boolean;
+  sensitive?: boolean;
+  default?: string;
 };
 
 const MANIFEST_DIRS = [".cursor-plugin", ".claude-plugin", ".agents/plugins"];
@@ -176,6 +187,27 @@ export function collectVariables(value: unknown, into = new Set<string>()): Set<
   return into;
 }
 
+const FIELD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseUserConfig(raw: unknown): ConfigField[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const out: ConfigField[] = [];
+  for (const [name, def] of Object.entries(raw)) {
+    if (!FIELD_NAME_RE.test(name) || !def || typeof def !== "object") continue;
+    const o = def as Record<string, unknown>;
+    out.push({
+      name,
+      title: str(o.title),
+      description: str(o.description),
+      required: o.required === true,
+      sensitive: typeof o.sensitive === "boolean" ? o.sensitive : undefined,
+      default: typeof o.default === "string" ? o.default : undefined,
+    });
+  }
+  return out;
+}
+
 export function analyzePlugin(root: string): PluginContents {
   const manifestFile = findManifestFile(root, "plugin.json");
   const manifest = manifestFile ? (readJsonFile(manifestFile) ?? {}) : {};
@@ -211,5 +243,6 @@ export function analyzePlugin(root: string): PluginContents {
     mcpServers,
     hasHooks: isFile(path.join(root, "hooks", "hooks.json")) || isFile(path.join(root, "hooks.json")),
     variables: [...collectVariables(mcpServers)].sort(),
+    configFields: parseUserConfig(manifest.userConfig),
   };
 }

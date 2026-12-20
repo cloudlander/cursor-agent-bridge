@@ -3,13 +3,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeConfig } from "../config.js";
-import { runMcpLoginSpawn, type McpLoginResult } from "./mcp-login.js";
+import {
+  pluginLoginScript,
+  runMcpLoginSpawn,
+  runPluginScriptLogin,
+  type McpLoginResult,
+} from "./mcp-login.js";
 import { startClaudeMcpLogin } from "./mcp-login-claude.js";
 import { analyzePlugin } from "./manifest.js";
 import { ensureRemoteMcpClients } from "./bridge-mcp-url.js";
 import {
   deployInstalledPlugin,
   deployInstalledPluginAsync,
+  listConfigFields,
   listConfigVariables,
   undeployPlugin,
 } from "./deploy.js";
@@ -31,7 +37,7 @@ import {
   parseCatalog,
   parseCatalogAsync,
   syncMarketplace,
-  validateGitUrl,
+  validateMarketplaceUrl,
   type CatalogEntry,
 } from "./marketplace.js";
 import {
@@ -42,6 +48,7 @@ import {
   ApiError,
   assertSafeName,
   emptyConfig,
+  isPluginInstance,
   maskConfig,
   OFFICIAL_MARKETPLACE,
   pluginPaths,
@@ -105,7 +112,7 @@ export async function addMarketplace(
   url: string,
   name?: string,
 ): Promise<MarketplaceDef> {
-  const gitUrl = validateGitUrl(url);
+  const gitUrl = validateMarketplaceUrl(url);
   const id = marketplaceIdFromUrl(gitUrl);
   assertSafeName("marketplace id", id);
   return withRegistryLock(async () => {
@@ -150,6 +157,8 @@ export type CatalogRow = CatalogEntry & {
   cliCache?: boolean;
   /** Cursor CLI already wrote MCP entries for this plugin (may differ from proxy install). */
   cliDeployed?: boolean;
+  /** Extra instances of this plugin installed under other names. */
+  instances?: { id: string; name: string }[];
 };
 
 export type CatalogSearchResult = {
@@ -343,7 +352,15 @@ export async function searchCatalog(
     ? reg.marketplaces.filter((m) => m.id === opts.marketplaceId)
     : reg.marketplaces;
   const q = opts.q?.trim().toLowerCase();
-  const installedMap = new Map(reg.plugins.map((p) => [`${p.marketplaceId}/${p.name}`, p]));
+  const installedMap = new Map(
+    reg.plugins.filter((p) => !isPluginInstance(p)).map((p) => [`${p.marketplaceId}/${p.name}`, p]),
+  );
+  const instanceMap = new Map<string, { id: string; name: string }[]>();
+  for (const p of reg.plugins) {
+    if (!isPluginInstance(p)) continue;
+    const key = `${p.marketplaceId}/${p.baseName}`;
+    instanceMap.set(key, [...(instanceMap.get(key) ?? []), { id: p.id, name: p.name }]);
+  }
 
   const byKey = new Map<string, CatalogRow>();
   for (const m of markets) {
@@ -410,6 +427,7 @@ export async function searchCatalog(
       ...e,
       installed: Boolean(inst),
       enabled: inst?.enabled,
+      instances: instanceMap.get(key),
       cliDeployed: isCliMcpDeployed(config, e.name, mcpKeys),
     });
   }
@@ -480,7 +498,30 @@ async function resolveCatalogEntry(
 export type InstallPluginOptions = {
   /** Batch CLI sync — redeploy once after import loop. */
   skipDeploy?: boolean;
+  /** Install as an extra instance under this name (own config and MCP keys; MCP servers only). */
+  instanceName?: string;
 };
+
+function pluginMcpKeys(config: BridgeConfig, p: InstalledPlugin): string[] {
+  try {
+    const servers = Object.keys(analyzePlugin(installDir(config, p.id)).mcpServers);
+    return servers.map((s) => mcpKey(p.name, s));
+  } catch {
+    return p.deployed?.mcpServers ?? [];
+  }
+}
+
+function suggestInstanceName(
+  plugins: InstalledPlugin[],
+  marketplaceId: string,
+  baseName: string,
+): string {
+  const taken = new Set(plugins.filter((p) => p.marketplaceId === marketplaceId).map((p) => p.name));
+  for (let n = 2; ; n++) {
+    const candidate = `${baseName}-${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
 
 export async function installPlugin(
   config: BridgeConfig,
@@ -489,11 +530,24 @@ export async function installPlugin(
   opts: InstallPluginOptions = {},
 ): Promise<InstalledPlugin> {
   assertSafeName("plugin name", name);
-  const id = pluginId(marketplaceId, name);
+  const instanceName =
+    opts.instanceName === undefined ? name : assertSafeName("instance name", opts.instanceName);
+  const isInstance = instanceName !== name;
+  const id = pluginId(marketplaceId, instanceName);
   return withRegistryLock(async () => {
     const reg = readRegistry(config);
     if (reg.plugins.some((p) => p.id === id)) {
-      throw new ApiError(409, "plugin already installed");
+      if (opts.instanceName !== undefined) {
+        throw new ApiError(409, `name already in use: ${instanceName}`, { code: "name_taken" });
+      }
+      const instances = reg.plugins
+        .filter((p) => p.marketplaceId === marketplaceId && (p.baseName ?? p.name) === name)
+        .map((p) => ({ id: p.id, name: p.name, mcpKeys: p.deployed?.mcpServers ?? [] }));
+      throw new ApiError(409, "plugin already installed", {
+        code: "already_installed",
+        instances,
+        suggestedName: suggestInstanceName(reg.plugins, marketplaceId, name),
+      });
     }
     if (reg.cliSyncBlocked?.length) {
       reg.cliSyncBlocked = reg.cliSyncBlocked.filter((x) => x !== id);
@@ -501,6 +555,15 @@ export async function installPlugin(
     const { marketplace, entry } = await resolveCatalogEntry(config, marketplaceId, name);
     const fetched = await fetchPluginSource(config, marketplace, entry.source);
     try {
+      if (isInstance) {
+        const serverNames = Object.keys(analyzePlugin(fetched.dir).mcpServers);
+        if (!serverNames.length) {
+          throw new ApiError(400, "plugin has no MCP servers; extra instances only apply to MCP plugins");
+        }
+        const used = new Set(reg.plugins.flatMap((p) => pluginMcpKeys(config, p)));
+        const clash = serverNames.map((s) => mcpKey(instanceName, s)).find((k) => used.has(k));
+        if (clash) throw new ApiError(409, `MCP name already in use: ${clash}`, { code: "name_taken" });
+      }
       const dest = installDir(config, id);
       fs.rmSync(dest, { recursive: true, force: true });
       fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -508,7 +571,8 @@ export async function installPlugin(
       const now = new Date().toISOString();
       const plugin: InstalledPlugin = {
         id,
-        name,
+        name: instanceName,
+        ...(isInstance ? { baseName: name } : {}),
         marketplaceId,
         version: entry.version,
         description: entry.description,
@@ -547,7 +611,7 @@ export async function updatePlugin(config: BridgeConfig, id: string): Promise<In
     const { marketplace, entry } = await resolveCatalogEntry(
       config,
       plugin.marketplaceId,
-      plugin.name,
+      plugin.baseName ?? plugin.name,
     );
     const fetched = await fetchPluginSource(config, marketplace, entry.source);
     try {
@@ -577,8 +641,10 @@ export async function uninstallPlugin(config: BridgeConfig, id: string): Promise
     undeployPlugin(plugin, config);
     fs.rmSync(installDir(config, id), { recursive: true, force: true });
     reg.plugins = reg.plugins.filter((p) => p.id !== id);
-    if (!reg.cliSyncBlocked) reg.cliSyncBlocked = [];
-    if (!reg.cliSyncBlocked.includes(id)) reg.cliSyncBlocked.push(id);
+    if (!isPluginInstance(plugin)) {
+      if (!reg.cliSyncBlocked) reg.cliSyncBlocked = [];
+      if (!reg.cliSyncBlocked.includes(id)) reg.cliSyncBlocked.push(id);
+    }
     writeRegistry(config, reg);
   });
 }
@@ -654,6 +720,7 @@ export function getPluginDetail(config: BridgeConfig, id: string) {
       config: maskConfig(plugin.config),
     },
     variables: contents ? listConfigVariables(contents) : [],
+    fields: contents ? listConfigFields(contents) : [],
     mcpServerNames: contents ? Object.keys(contents.mcpServers) : [],
     skills: contents?.skills.map((s) => ({ name: s.name, dirName: s.dirName })) ?? [],
     hasHooks: contents?.hasHooks ?? false,
@@ -694,6 +761,10 @@ export async function startMcpLogin(
     }
   }
   const key = mcpKey(plugin.name, serverName);
+  const script = fs.existsSync(root)
+    ? pluginLoginScript(root, analyzePlugin(root).mcpServers[serverName])
+    : undefined;
+  if (script) return runPluginScriptLogin(root, script, key, { publicOrigin });
   if (claudeAccountDir) {
     return startClaudeMcpLogin(config, claudeAccountDir, key, { publicOrigin });
   }
@@ -723,6 +794,8 @@ export async function startCatalogMcpLogin(
       : servers[0];
   if (!server) throw new ApiError(400, "no MCP server selected");
   const key = mcpKey(name, server);
+  const script = pluginLoginScript(cacheDir, contents.mcpServers[server]);
+  if (script) return runPluginScriptLogin(cacheDir, script, key, { publicOrigin });
   if (claudeAccountDir) {
     return startClaudeMcpLogin(config, claudeAccountDir, key, { publicOrigin });
   }

@@ -3,6 +3,7 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { writeCatalogEntry } from "./app-catalog.js";
@@ -242,6 +243,89 @@ describe("internal api tools", () => {
     const unknown = await call(base, "GET", "/internal/agent/tools?account=nope");
     expect(unknown.status).toBe(409);
     expect(unknown.body.error.code).toBe("account_unavailable");
+  });
+});
+
+describe("internal api mcp", () => {
+  const fake = fileURLToPath(new URL("./__tests__/fake-mcp-stdio-server.mjs", import.meta.url));
+  let savedHome: string | undefined;
+
+  beforeEach(() => {
+    savedHome = process.env.HOME;
+    process.env.HOME = dir;
+    fs.mkdirSync(path.join(dir, "cfg"));
+    config.configDirs = [path.join(dir, "cfg")];
+    fs.writeFileSync(
+      path.join(dir, "cfg", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          local: { command: process.execPath, args: [fake] },
+          off: { command: process.execPath, args: [fake] },
+          oauth: { url: "https://mcp.example/oauth" },
+        },
+      }),
+    );
+    fs.mkdirSync(path.join(dir, "state"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "state", "tools-state.json"), JSON.stringify({ version: 1, disabledMcps: ["off"] }));
+  });
+
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+  });
+
+  it("lists only servers an app can call directly", async () => {
+    const base = await listen();
+    const res = await call(base, "GET", "/internal/mcp/servers");
+    expect(res.status).toBe(200);
+    expect(res.body.servers).toEqual([{ name: "local", transport: "stdio", status: "unknown" }]);
+  });
+
+  it("lists tools and calls one without a model", async () => {
+    const base = await listen();
+    const tools = await call(base, "GET", "/internal/mcp/servers/local/tools");
+    expect(tools.status).toBe(200);
+    expect(tools.body.tools.map((t: { name: string }) => t.name)).toContain("echo");
+
+    const result = await call(base, "POST", "/internal/mcp/servers/local/tools/echo", {
+      body: { arguments: { text: "hi" } },
+    });
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ content: [{ type: "text", text: "hi" }], isError: false });
+
+    const failed = await call(base, "POST", "/internal/mcp/servers/local/tools/boom", { body: {} });
+    expect(failed.body.isError).toBe(true);
+  });
+
+  it("hides disabled and OAuth servers behind the same 404", async () => {
+    const base = await listen();
+    for (const name of ["off", "oauth", "ghost"]) {
+      const tools = await call(base, "GET", `/internal/mcp/servers/${name}/tools`);
+      expect(tools.status).toBe(404);
+      expect(tools.body.error.code).toBe("server_not_found");
+      const invoked = await call(base, "POST", `/internal/mcp/servers/${name}/tools/echo`, { body: {} });
+      expect(invoked.status).toBe(404);
+      expect(invoked.body.error.code).toBe("server_not_found");
+    }
+  });
+
+  it("validates the call and reports unknown tools and timeouts", async () => {
+    const base = await listen();
+    const url = "/internal/mcp/servers/local/tools";
+    expect((await call(base, "POST", `${url}/echo`, { body: { arguments: [] } })).status).toBe(400);
+    expect((await call(base, "POST", `${url}/echo`, { body: { timeoutMs: "x" } })).status).toBe(400);
+    const missing = await call(base, "POST", `${url}/nope`, { body: {} });
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("tool_not_found");
+    const slow = await call(base, "POST", `${url}/slow`, { body: { arguments: { ms: 5000 }, timeoutMs: 1000 } });
+    expect(slow.status).toBe(504);
+    expect(slow.body.error.code).toBe("timeout");
+  });
+
+  it("requires app credentials", async () => {
+    const base = await listen();
+    expect((await call(base, "GET", "/internal/mcp/servers", { token: "x".repeat(64) })).status).toBe(401);
+    expect((await call(base, "POST", "/internal/mcp/servers/local/tools/echo", { token: "x".repeat(64), body: {} })).status).toBe(401);
   });
 });
 

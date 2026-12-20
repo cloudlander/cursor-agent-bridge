@@ -20,6 +20,13 @@ import type { BridgeConfig } from "./config.js";
 import { appsDirOf } from "./dynamic-apps.js";
 import type { CursorExecutionMode } from "./execution-mode.js";
 import { BodyTooLargeError, json, readBodyLimited, writeSseHeaders } from "./http.js";
+import {
+  callServerTool,
+  closeAllMcpConnections,
+  listDirectCallableServers,
+  listServerTools,
+  McpDirectError,
+} from "./mcp-direct.js";
 import { providerIdForConfigDir, getProvider } from "./providers/registry.js";
 import { getToolsSnapshot } from "./tools-manager.js";
 import { resolveWorkspace } from "./workspace.js";
@@ -48,6 +55,7 @@ const MIN_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
 const SSE_PING_MS = 15_000;
 const JOB_PATH = /^\/internal\/agent\/jobs\/([A-Za-z0-9-]+)(\/events)?$/;
+const MCP_TOOLS_PATH = /^\/internal\/mcp\/servers\/([^/]+)\/tools(?:\/([^/]+))?$/;
 const MODES: readonly CursorExecutionMode[] = ["agent", "ask", "plan"];
 
 export type InternalJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
@@ -475,6 +483,68 @@ export function createInternalApiHandler(
           });
         }
 
+        if (req.method === "GET" && pathname === "/internal/mcp/servers") {
+          return json(res, 200, {
+            servers: listDirectCallableServers(config).map((s) => ({
+              name: s.name,
+              transport: s.transport,
+              status: s.status,
+            })),
+          });
+        }
+
+        const mcpMatch = MCP_TOOLS_PATH.exec(pathname);
+        // GET lists a server's tools; POST calls one.
+        const mcpRoute =
+          mcpMatch && (req.method === "GET" ? !mcpMatch[2] : req.method === "POST" ? !!mcpMatch[2] : false);
+        if (mcpMatch && mcpRoute) {
+          let server: string;
+          let tool: string | undefined;
+          try {
+            server = decodeURIComponent(mcpMatch[1]!);
+            tool = mcpMatch[2] ? decodeURIComponent(mcpMatch[2]) : undefined;
+          } catch {
+            return fail(res, 404, "server_not_found", "MCP server not found");
+          }
+          try {
+            if (!tool) return json(res, 200, { tools: await listServerTools(config, server) });
+            const body = await readJson(req, res);
+            if (!body) return;
+            if (body.arguments !== undefined && (!body.arguments || typeof body.arguments !== "object" || Array.isArray(body.arguments))) {
+              return fail(res, 400, "invalid_request", "arguments must be an object");
+            }
+            if (body.timeoutMs !== undefined && (typeof body.timeoutMs !== "number" || !Number.isFinite(body.timeoutMs))) {
+              return fail(res, 400, "invalid_request", "timeoutMs must be a number");
+            }
+            const abort = new AbortController();
+            res.on("close", () => {
+              if (!res.writableEnded) abort.abort();
+            });
+            const startedAt = Date.now();
+            let outcome = "ok";
+            try {
+              const result = await callServerTool(
+                config,
+                server,
+                tool,
+                (body.arguments as Record<string, unknown> | undefined) ?? {},
+                { timeoutMs: body.timeoutMs as number | undefined, signal: abort.signal },
+              );
+              if (result.isError) outcome = "tool_error";
+              return json(res, 200, result);
+            } catch (error) {
+              outcome = error instanceof McpDirectError ? error.code : "error";
+              throw error;
+            } finally {
+              // Only names and timing: arguments and results can hold secrets.
+              console.error(`[internal-api] app=${app} mcp=${server}/${tool} result=${outcome} ms=${Date.now() - startedAt}`);
+            }
+          } catch (error) {
+            if (error instanceof McpDirectError) return fail(res, error.status, error.code, error.message);
+            throw error;
+          }
+        }
+
         if (req.method === "GET" && pathname === "/internal/workspaces") {
           const records = await listWorkspaces(config);
           return json(res, 200, {
@@ -599,6 +669,7 @@ export async function stopInternalApi(): Promise<void> {
   running = undefined;
   for (const entry of jobs.values()) cancelJob(entry);
   jobs.clear();
+  await closeAllMcpConnections();
   if (!current) return;
   await new Promise<void>((resolve) => {
     current.server.closeAllConnections?.();

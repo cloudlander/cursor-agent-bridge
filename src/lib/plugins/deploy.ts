@@ -28,6 +28,8 @@ import {
   type InstalledPlugin,
   type PluginConfig,
   type ServerOverride,
+  isPluginInstance,
+  looksSecret,
 } from "./store.js";
 
 const PROXY_MARKER = ".cursor-api-proxy-owner";
@@ -320,9 +322,15 @@ export function deployPluginToTarget(
     warnings.push("hooks are not deployed (security)");
   }
   undeployFromTarget(plugin, configDir, plugin.deployed);
-  const skills = deploySkills(plugin, contents, configDir, warnings);
-  const commands = deployFlatFiles(plugin, contents.commands, "commands", configDir, warnings);
-  const agents = deployFlatFiles(plugin, contents.agents, "agents", configDir, warnings);
+  // Extra instances only add MCP servers; skills/commands/agents belong to the primary install.
+  const mcpOnly = isPluginInstance(plugin);
+  const skills = mcpOnly ? [] : deploySkills(plugin, contents, configDir, warnings);
+  const commands = mcpOnly
+    ? []
+    : deployFlatFiles(plugin, contents.commands, "commands", configDir, warnings);
+  const agents = mcpOnly
+    ? []
+    : deployFlatFiles(plugin, contents.agents, "agents", configDir, warnings);
   const mcpServers = deployMcp(plugin, contents, pluginRoot, configDir, remoteClients);
   return { skills, commands, agents, mcpServers, warnings };
 }
@@ -419,4 +427,17 @@ export function seedChatOnlyCursorDir(cursorDir: string, config: BridgeConfig): 
 
 export function listConfigVariables(contents: PluginContents): string[] {
   return [...collectVariables(contents.mcpServers)].sort();
+}
+
+/** Settings shown in the config dialog: declared `userConfig` first, then undeclared `${env:X}` references. */
+export function listConfigFields(contents: PluginContents) {
+  const fields = contents.configFields.map((f) => ({
+    ...f,
+    sensitive: f.sensitive ?? looksSecret(f.name),
+  }));
+  const declared = new Set(fields.map((f) => f.name));
+  for (const name of listConfigVariables(contents)) {
+    if (!declared.has(name)) fields.push({ name, required: false, sensitive: looksSecret(name) });
+  }
+  return fields;
 }

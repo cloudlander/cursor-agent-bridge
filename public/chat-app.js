@@ -1829,8 +1829,7 @@
       if (!ok) throw new Error('missing session');
       if (state.activeId === id) {
         renderMessages();
-        const titleEl = $('chat-title');
-        if (titleEl) titleEl.textContent = threadTitle(id);
+        setChatTitle(threadTitle(id));
       }
       renderThreadList();
     } catch {
@@ -1922,6 +1921,13 @@
       }
     }
     return changed;
+  }
+
+  function setChatTitle(text) {
+    const titleEl = $('chat-title');
+    if (!titleEl) return;
+    titleEl.textContent = text;
+    titleEl.title = text;
   }
 
   function threadTitle(threadOrId) {
@@ -5461,8 +5467,7 @@
 
   function renderToolbar() {
     const thread = activeThread();
-    const titleEl = $('chat-title');
-    if (titleEl) titleEl.textContent = thread ? threadTitle(thread) : 'New chat';
+    setChatTitle(thread ? threadTitle(thread) : 'New chat');
 
     renderModeOptions();
     renderAccountOptions();
@@ -5989,8 +5994,7 @@
       renderComposerState();
       if (thread.id === state.activeId) {
         renderMessages();
-        const titleEl = $('chat-title');
-        if (titleEl) titleEl.textContent = threadTitle(thread);
+        setChatTitle(threadTitle(thread));
       }
       renderThreadList();
       void refreshSessionCatalog();
@@ -6202,8 +6206,7 @@
       renderComposerState();
       if (thread.id === state.activeId) {
         renderMessages();
-        const titleEl = $('chat-title');
-        if (titleEl) titleEl.textContent = threadTitle(thread);
+        setChatTitle(threadTitle(thread));
       }
       renderThreadList();
       void refreshSessionCatalog();

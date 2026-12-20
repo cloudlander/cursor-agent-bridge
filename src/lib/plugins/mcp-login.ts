@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
 import * as path from "node:path";
 
 import type { BridgeConfig } from "../config.js";
@@ -261,6 +262,55 @@ export async function runMcpLoginSpawn(
             stdio: ["ignore", "pipe", "pipe"],
           },
         ),
+    },
+    options,
+  );
+}
+
+/**
+ * The CLI's `mcp login` only drives OAuth for HTTP/SSE servers. A stdio plugin server that
+ * ships its own `login.sh` (PKCE flow, prints the authorize URL with `--no-browser`) gets the
+ * same dialog and callback relay through this script instead.
+ */
+export function pluginLoginScript(
+  pluginRoot: string,
+  server: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!server || typeof server.command !== "string" || typeof server.url === "string") {
+    return undefined;
+  }
+  const script = path.join(pluginRoot, "login.sh");
+  return fs.existsSync(script) ? script : undefined;
+}
+
+export function runPluginScriptLogin(
+  pluginRoot: string,
+  script: string,
+  mcpKey: string,
+  options?: McpLoginOptions,
+): Promise<McpLoginResult> {
+  const manualCommand = script;
+  return runMcpLogin(
+    {
+      mcpKey,
+      manualCommand,
+      prepare: async () => {
+        // A plugin with run.sh builds its own environment on demand (login.sh calls it).
+        const ok =
+          fs.existsSync(path.join(pluginRoot, "run.sh")) ||
+          fs.existsSync(path.join(pluginRoot, ".venv", "bin", "python"));
+        return {
+          ok,
+          output: "",
+          hint: `The plugin is not set up yet. Run ${path.join(pluginRoot, "setup.sh")} first, then log in again.`,
+        };
+      },
+      spawn: () =>
+        spawn("sh", [script, "--no-browser"], {
+          cwd: pluginRoot,
+          env: { ...process.env, PYTHONUNBUFFERED: "1" },
+          stdio: ["ignore", "pipe", "pipe"],
+        }),
     },
     options,
   );

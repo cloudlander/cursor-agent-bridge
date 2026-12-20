@@ -75,7 +75,7 @@
       </div>
       <div class="card-body">
         <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
-          <input id="mp-url" placeholder="https://github.com/org/plugins.git" style="flex: 2; min-width: 200px; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text);" />
+          <input id="mp-url" placeholder="https://github.com/org/plugins.git or /abs/path/to/local/marketplace" style="flex: 2; min-width: 200px; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text);" />
           <input id="mp-name" placeholder="Display name (optional)" style="flex: 1; min-width: 120px; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text);" />
           <button class="btn small primary" id="add-mp-btn">Add</button>
         </div>
@@ -94,6 +94,26 @@
       <div style="padding: 12px 16px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end;">
         <button type="button" class="btn" id="config-cancel">Cancel</button>
         <button type="button" class="btn primary" id="config-save">Save & redeploy</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="instance-dialog" aria-labelledby="instance-title" style="background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 10px; max-width: 520px; width: 92vw; padding: 0;">
+    <form id="instance-form" method="dialog" style="margin: 0;">
+      <div class="card-head" style="padding: 14px 16px;">
+        <span id="instance-title">Create a new instance?</span>
+      </div>
+      <div class="card-body" style="padding: 14px 16px;">
+        <p id="instance-intro" class="muted-text" style="margin: 0 0 10px; font-size: 13px;"></p>
+        <ul id="instance-existing" class="mono" style="margin: 0 0 12px; padding-left: 18px; font-size: 12px;"></ul>
+        <label for="instance-name" class="muted-text" style="font-size: 12px;">New instance name</label>
+        <input id="instance-name" autocomplete="off" spellcheck="false" style="width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text);" />
+        <p id="instance-preview" class="muted-text mono" style="font-size: 11px; margin: 8px 0 0;"></p>
+        <p id="instance-error" role="alert" hidden style="color: var(--red); font-size: 12px; margin: 8px 0 0;"></p>
+      </div>
+      <div style="padding: 12px 16px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end;">
+        <button type="button" class="btn" id="instance-cancel">Cancel</button>
+        <button type="submit" class="btn primary" id="instance-ok">Create instance</button>
       </div>
     </form>
   </dialog>

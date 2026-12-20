@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 import type { BridgeConfig } from "../config.js";
@@ -56,6 +57,36 @@ export function validateGitUrl(url: unknown): string {
   return u;
 }
 
+/** True when a marketplace url is a local directory (absolute path or `~/…`). */
+export function isLocalMarketplaceUrl(url: string): boolean {
+  const u = url.trim();
+  return u.startsWith("/") || u === "~" || u.startsWith("~/");
+}
+
+/** Validate a marketplace url: network git URL or an existing local directory (returned absolute). */
+export function validateMarketplaceUrl(url: unknown): string {
+  if (typeof url !== "string") throw new ApiError(400, "url is required");
+  const u = url.trim();
+  if (!isLocalMarketplaceUrl(u)) return validateGitUrl(u);
+  if (/\0/.test(u)) throw new ApiError(400, "invalid local path");
+  const abs = path.resolve(u.startsWith("~") ? path.join(os.homedir(), u.slice(1)) : u);
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(abs);
+  } catch {
+    throw new ApiError(400, `local marketplace directory not found: ${abs}`);
+  }
+  if (!st.isDirectory()) throw new ApiError(400, `not a directory: ${abs}`);
+  return abs;
+}
+
+/** On-disk directory holding a marketplace: the local dir itself, or the bridge's clone. */
+function marketplaceDir(config: BridgeConfig, m: MarketplaceDef): string {
+  return isLocalMarketplaceUrl(m.url)
+    ? path.resolve(m.url)
+    : path.join(pluginPaths(config).marketplacesDir, m.id);
+}
+
 export function git(args: string[], cwd?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -109,6 +140,13 @@ export async function syncMarketplace(
   force = false,
 ): Promise<string> {
   assertSafeName("marketplace id", m.id);
+  if (isLocalMarketplaceUrl(m.url)) {
+    const local = path.resolve(m.url);
+    if (!fs.existsSync(local) || !fs.statSync(local).isDirectory()) {
+      throw new ApiError(404, `local marketplace directory missing: ${local}`);
+    }
+    return local;
+  }
   const dir = path.join(pluginPaths(config).marketplacesDir, m.id);
   const fresh = Date.now() - (lastSync.get(m.id) ?? 0) < CATALOG_TTL_MS;
   if (fs.existsSync(path.join(dir, ".git"))) {
@@ -286,7 +324,7 @@ export function loadCatalogFromDisk(
   config: BridgeConfig,
   m: MarketplaceDef,
 ): CatalogEntry[] | null {
-  const dir = path.join(pluginPaths(config).marketplacesDir, m.id);
+  const dir = marketplaceDir(config, m);
   if (!fs.existsSync(dir)) return null;
   try {
     return parseCatalog(m.id, dir);
@@ -309,7 +347,7 @@ export async function loadCatalogFromDiskAsync(
   m: MarketplaceDef,
 ): Promise<CatalogEntry[] | null> {
   await yieldToEventLoop();
-  const dir = path.join(pluginPaths(config).marketplacesDir, m.id);
+  const dir = marketplaceDir(config, m);
   if (!fs.existsSync(dir)) return null;
   try {
     return await parseCatalogAsync(m.id, dir);
@@ -373,14 +411,18 @@ export async function fetchPluginSource(
     }
     if (source.kind === "path") {
       const repo = await syncMarketplace(config, m);
+      const local = isLocalMarketplaceUrl(m.url);
       const rel = safeRelPath(source.path);
-      if (rel) await git(["sparse-checkout", "add", "--", rel], repo);
+      if (rel && !local) await git(["sparse-checkout", "add", "--", rel], repo);
       const src = path.join(repo, rel);
       if (!fs.existsSync(src) || !isInside(repo, src)) {
         throw new ApiError(404, `plugin path not found in marketplace: ${source.path}`);
       }
       copyTree(src, staging);
-      return { dir: staging, commit: await git(["rev-parse", "HEAD"], repo), cleanup };
+      let commit: string | undefined;
+      if (!local) commit = await git(["rev-parse", "HEAD"], repo);
+      else if (fs.existsSync(path.join(repo, ".git"))) commit = await git(["rev-parse", "HEAD"], repo).catch(() => undefined);
+      return { dir: staging, commit, cleanup };
     }
     const tmp = `${staging}-clone`;
     cleanups.push(() => fs.rmSync(tmp, { recursive: true, force: true }));

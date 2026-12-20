@@ -41,6 +41,8 @@ export type InstalledPlugin = {
   /** `<marketplaceId>/<name>` */
   id: string;
   name: string;
+  /** Catalog name this install was made from when it is an extra instance (`name` differs). */
+  baseName?: string;
   marketplaceId: string;
   version?: string;
   description?: string;
@@ -82,6 +84,8 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    /** Extra JSON fields merged into the HTTP error body. */
+    public extra?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -109,6 +113,11 @@ export function parseInstalledPluginId(raw: string): string {
     throw new ApiError(400, "invalid plugin id");
   }
   return id;
+}
+
+/** Extra instance of a catalog plugin (installed under a different name). */
+export function isPluginInstance(p: Pick<InstalledPlugin, "name" | "baseName">): boolean {
+  return Boolean(p.baseName && p.baseName !== p.name);
 }
 
 export function emptyConfig(): PluginConfig {

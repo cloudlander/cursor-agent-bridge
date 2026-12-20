@@ -20,7 +20,12 @@ async function api(path, opts = {}) {
   } catch {
     data = { error: text };
   }
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) {
+    const err = new Error(data.error || res.statusText);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -241,6 +246,7 @@ function renderPluginCard(p) {
           }
           <span class="muted-text mono" style="font-size: 11px;"> ${esc(p.marketplaceId)}</span>
           ${p.installed ? '<span class="badge" style="margin-left:6px;">installed</span>' : ""}
+          ${(p.instances || []).map((i) => `<span class="badge muted mono" style="margin-left:6px;" title="extra instance">${esc(i.name)}</span>`).join("")}
           ${p.cloudCatalog && !p.installed ? '<span class="badge" style="margin-left:6px;">IDE marketplace</span>' : ""}
           ${p.cliCache && !p.installed ? '<span class="badge" style="margin-left:6px;">CLI cache</span>' : ""}
           ${p.cliDeployed && !p.installed ? '<span class="badge" style="margin-left:6px;">CLI MCP</span>' : ""}
@@ -250,7 +256,7 @@ function renderPluginCard(p) {
         <div style="flex-shrink: 0;">
           ${
             p.installed
-              ? `<button class="btn small" data-config="${esc(p.marketplaceId)}/${esc(p.name)}">Configure</button>`
+              ? `<button class="btn small" data-config="${esc(p.marketplaceId)}/${esc(p.name)}">Configure</button> <button class="btn small" data-add-instance="${esc(p.marketplaceId)}" data-name="${esc(p.name)}" title="Install another copy with its own configuration">Add instance</button>`
               : `${
                   p.cliDeployed
                     ? `<button class="btn small" data-oauth-mp="${esc(p.marketplaceId)}" data-oauth-name="${esc(p.name)}">OAuth login</button> `
@@ -326,6 +332,11 @@ function wireCatalogListActions(root) {
       installPlugin(btn.dataset.install, btn.dataset.name),
     );
   });
+  root.querySelectorAll("[data-add-instance]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      addInstance(btn.dataset.addInstance, btn.dataset.name),
+    );
+  });
   root.querySelectorAll("[data-config]").forEach((btn) => {
     btn.addEventListener("click", () => openConfig(btn.dataset.config));
   });
@@ -390,6 +401,7 @@ async function loadInstalled() {
         <div>
           <strong>${esc(p.name)}</strong>
           <span class="muted-text mono"> ${esc(p.id)}</span>
+          ${p.baseName && p.baseName !== p.name ? `<span class="badge muted" style="margin-left:6px;" title="Extra instance of ${esc(p.baseName)}">instance of ${esc(p.baseName)}</span>` : ""}
           <div class="muted-text" style="font-size: 12px; margin-top: 4px;">
             ${p.enabled ? "enabled" : "disabled"} · updated ${esc(p.updatedAt?.slice(0, 19) || "")}
           </div>
@@ -397,6 +409,7 @@ async function loadInstalled() {
         <div style="display:flex; flex-wrap: wrap; gap: 6px;">
           <button class="btn small" data-cfg="${esc(p.id)}">Configure</button>
           <button class="btn small" data-upd="${esc(p.id)}">Update</button>
+          ${p.deployed?.mcpServers?.length ? `<button class="btn small" data-inst-mp="${esc(p.marketplaceId)}" data-inst-name="${esc(p.baseName || p.name)}" title="Install another copy with its own configuration">Add instance</button>` : ""}
           <button class="btn small" data-toggle="${esc(p.id)}" data-en="${p.enabled ? "0" : "1"}">${p.enabled ? "Disable" : "Enable"}</button>
           <button class="btn small danger" data-un="${esc(p.id)}">Uninstall</button>
         </div>
@@ -406,6 +419,11 @@ async function loadInstalled() {
     .join("");
   el.querySelectorAll("[data-cfg]").forEach((b) =>
     b.addEventListener("click", () => openConfig(b.dataset.cfg)),
+  );
+  el.querySelectorAll("[data-inst-mp]").forEach((b) =>
+    b.addEventListener("click", () =>
+      addInstance(b.dataset.instMp, b.dataset.instName),
+    ),
   );
   el.querySelectorAll("[data-upd]").forEach((b) =>
     b.addEventListener("click", () => updatePlugin(b.dataset.upd)),
@@ -420,17 +438,126 @@ async function loadInstalled() {
   );
 }
 
-async function installPlugin(marketplaceId, name) {
+async function installPlugin(marketplaceId, name, instanceName) {
   const pending = api("/api/plugins/install", {
     method: "POST",
-    body: JSON.stringify({ marketplaceId, name }),
+    body: JSON.stringify(instanceName ? { marketplaceId, name, instanceName } : { marketplaceId, name }),
   });
   trackSlowPluginRpc(pending);
   try {
-    await pending;
+    const { plugin } = await pending;
     await refreshAll();
+    return plugin;
   } catch (e) {
+    if (!instanceName && e.data?.code === "already_installed") {
+      await addInstance(marketplaceId, name, e.data);
+      return undefined;
+    }
     alert(e.message);
+    return undefined;
+  }
+}
+
+function instanceMcpKeyPreview(name, servers) {
+  return servers.length
+    ? `MCP: ${servers.map((s) => `plugin-${name}-${s}`).join(", ")}`
+    : `MCP name: plugin-${name}-<server>`;
+}
+
+/** Ask for a new instance name; resolves to the entered name or null when cancelled. */
+function askInstanceName({ name, instances, suggestedName }) {
+  const dlg = $("instance-dialog");
+  const input = $("instance-name");
+  const err = $("instance-error");
+  const servers = [
+    ...new Set(
+      instances.flatMap((i) =>
+        (i.mcpKeys || []).map((k) => k.replace(`plugin-${i.name}-`, "")),
+      ),
+    ),
+  ];
+  $("instance-intro").textContent = instances.length
+    ? `"${name}" is already installed. Existing instances and their MCP names:`
+    : `Create an extra instance of "${name}" with its own configuration (for example another server URL).`;
+  $("instance-existing").innerHTML = instances
+    .map(
+      (i) =>
+        `<li>${esc(i.name)}${i.mcpKeys?.length ? ` — ${i.mcpKeys.map(esc).join(", ")}` : ""}</li>`,
+    )
+    .join("");
+  input.value = suggestedName;
+  err.hidden = true;
+  const preview = () => {
+    $("instance-preview").textContent = instanceMcpKeyPreview(input.value.trim() || "…", servers);
+  };
+  preview();
+  input.oninput = () => {
+    err.hidden = true;
+    preview();
+  };
+  return new Promise((resolve) => {
+    let result = null;
+    $("instance-form").onsubmit = () => {
+      const v = input.value.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(v) || v.includes("..")) {
+        err.textContent = "Use letters, digits, '.', '_' or '-' (must start with a letter or digit).";
+        err.hidden = false;
+        return false;
+      }
+      result = v;
+      return true;
+    };
+    $("instance-cancel").onclick = () => dlg.close();
+    dlg.onclose = () => resolve(result);
+    dlg.showModal();
+    input.focus();
+    input.select();
+  });
+}
+
+/**
+ * Create an extra instance of an already installed plugin. `info` comes from the 409
+ * `already_installed` response; without it the instances are read from the installed list.
+ */
+async function addInstance(marketplaceId, name, info) {
+  let data = info;
+  if (!data) {
+    try {
+      const { plugins } = await api("/api/plugins/installed");
+      const mine = plugins.filter(
+        (p) => p.marketplaceId === marketplaceId && (p.baseName || p.name) === name,
+      );
+      const taken = new Set(plugins.filter((p) => p.marketplaceId === marketplaceId).map((p) => p.name));
+      let n = 2;
+      while (taken.has(`${name}-${n}`)) n++;
+      data = {
+        instances: mine.map((p) => ({ id: p.id, name: p.name, mcpKeys: p.deployed?.mcpServers || [] })),
+        suggestedName: `${name}-${n}`,
+      };
+    } catch (e) {
+      alert(e.message);
+      return;
+    }
+  }
+  let suggested = data.suggestedName;
+  for (;;) {
+    const instanceName = await askInstanceName({ name, instances: data.instances, suggestedName: suggested });
+    if (!instanceName) return;
+    const pending = api("/api/plugins/install", {
+      method: "POST",
+      body: JSON.stringify({ marketplaceId, name, instanceName }),
+    });
+    trackSlowPluginRpc(pending);
+    try {
+      const { plugin } = await pending;
+      await refreshAll();
+      if (plugin?.id) await openConfig(plugin.id);
+      return;
+    } catch (e) {
+      alert(e.message);
+      if (e.data?.code !== "name_taken") return;
+      suggested = instanceName;
+    }
   }
 }
 
@@ -479,15 +606,24 @@ async function openConfig(id) {
   $("config-title").textContent = `Configure — ${id}`;
   const vars = detail.variables || [];
   const servers = detail.mcpServerNames || [];
-  const envRows = Object.entries(detail.plugin.config.env || {})
+  const fields = detail.fields || [];
+  const fieldNames = new Set(fields.map((f) => f.name));
+  const savedEnv = detail.plugin.config.env || {};
+  const fieldRows = fields.map((f) => fieldRow(f, savedEnv[f.name] ?? f.default)).join("");
+  const envRows = Object.entries(savedEnv)
+    .filter(([k]) => !fieldNames.has(k))
     .map(([k, v]) => envRow("env", k, v))
     .join("");
   const hdrRows = Object.entries(detail.plugin.config.headers || {})
     .map(([k, v]) => envRow("headers", k, v))
     .join("");
   $("config-body").innerHTML = `
-    <p class="muted-text">Env vars referenced by MCP: ${vars.length ? vars.map(esc).join(", ") : "none"}</p>
-    <h4>Global env</h4>
+    ${
+      fields.length
+        ? `<h4>Settings</h4><div id="field-rows">${fieldRows}</div>`
+        : `<p class="muted-text">Env vars referenced by MCP: ${vars.length ? vars.map(esc).join(", ") : "none"}</p>`
+    }
+    <h4 style="margin-top:16px;">${fields.length ? "Other env" : "Global env"}</h4>
     <div id="env-rows">${envRows || envRow("env", "", "")}</div>
     <button type="button" class="btn small" id="add-env">+ env</button>
     <h4 style="margin-top:16px;">Global headers</h4>
@@ -518,6 +654,29 @@ async function openConfig(id) {
   $("config-dialog").showModal();
 }
 
+function fieldRow(f, v) {
+  const inputStyle =
+    "width:100%; padding:6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; color: var(--text);";
+  return `<div style="margin-bottom:10px;">
+    <label class="mono" style="display:block; margin-bottom:4px;">${esc(f.title || f.name)}${f.title ? ` (${esc(f.name)})` : ""}${f.required ? ' <span style="color:#e5534b;">*</span>' : ""}</label>
+    <div class="cfg-row" data-kind="env" data-field="1"${f.required ? ' data-required="1"' : ""}>
+      <input type="hidden" class="cfg-key" value="${esc(f.name)}" />
+      <input class="cfg-val mono" type="${f.sensitive ? "password" : "text"}" autocomplete="off" placeholder="${esc(f.default ? `default: ${f.default}` : f.required ? "required" : "optional")}" value="${esc(v || "")}" style="${inputStyle}" />
+    </div>
+    ${f.description ? `<p class="muted-text" style="font-size:11px; margin:4px 0 0;">${esc(f.description)}</p>` : ""}
+  </div>`;
+}
+
+function missingRequiredFields() {
+  const missing = [];
+  $("config-body")
+    .querySelectorAll('.cfg-row[data-required="1"]')
+    .forEach((row) => {
+      if (!row.querySelector(".cfg-val").value.trim()) missing.push(row.querySelector(".cfg-key").value);
+    });
+  return missing;
+}
+
 function envRow(kind, k, v) {
   return `<div class="cfg-row" data-kind="${kind}" style="display:flex; gap:6px; margin-bottom:6px;">
     <input class="cfg-key mono" placeholder="name" value="${esc(k)}" style="flex:1; padding:6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; color: var(--text);" />
@@ -530,6 +689,7 @@ function collectMap(container, kind) {
   container.querySelectorAll(`.cfg-row[data-kind="${kind}"]`).forEach((row) => {
     const k = row.querySelector(".cfg-key").value.trim();
     const v = row.querySelector(".cfg-val").value;
+    if (row.dataset.field && !v.trim()) return;
     if (k) out[k] = v;
   });
   return out;
@@ -699,6 +859,14 @@ async function saveConfig(opts) {
   } catch {
     if (!options.quiet) alert("Invalid servers JSON");
     return { ok: false, error: "Invalid servers JSON" };
+  }
+  if (!options.quiet) {
+    const missing = missingRequiredFields();
+    if (missing.length) {
+      const error = `Required: ${missing.join(", ")}`;
+      alert(error);
+      return { ok: false, error };
+    }
   }
   const config = {
     env: collectMap($("config-body"), "env"),

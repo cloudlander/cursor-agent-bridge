@@ -1,3 +1,7 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -5,6 +9,8 @@ import {
   extractMcpLoginUrl,
   isLoopbackOnlyMcpOAuthLogin,
   loopbackRedirectTarget,
+  pluginLoginScript,
+  runPluginScriptLogin,
   rewriteOAuthRedirectUri,
   webOAuthCallbackEnabled,
 } from "./mcp-login.js";
@@ -140,5 +146,55 @@ describe("applyPublicOAuthCallback", () => {
     const login = "https://auth.example.com/o";
     const { callbackUrl } = applyPublicOAuthCallback(login, undefined);
     expect(callbackUrl).toBe("http://127.0.0.1:8787/callback");
+  });
+});
+
+describe("plugin login script", () => {
+  const mkRoot = () => fs.mkdtempSync(path.join(os.tmpdir(), "plugin-login-"));
+
+  it("applies only to stdio servers that ship login.sh", () => {
+    const root = mkRoot();
+    expect(pluginLoginScript(root, { command: "python" })).toBeUndefined();
+    fs.writeFileSync(path.join(root, "login.sh"), "#!/bin/sh\n");
+    expect(pluginLoginScript(root, { command: "python" })).toBe(path.join(root, "login.sh"));
+    expect(pluginLoginScript(root, { url: "https://mcp.example.com" })).toBeUndefined();
+    expect(pluginLoginScript(root, undefined)).toBeUndefined();
+  });
+
+  it("asks for setup when the venv is missing", async () => {
+    const root = mkRoot();
+    const script = path.join(root, "login.sh");
+    fs.writeFileSync(script, "#!/bin/sh\n");
+    const res = await runPluginScriptLogin(root, script, "k-missing-venv");
+    expect(res.ok).toBe(false);
+    expect(res.hint).toContain("setup.sh");
+  });
+
+  it("does not require a venv when the plugin ships run.sh", async () => {
+    const root = mkRoot();
+    fs.writeFileSync(path.join(root, "run.sh"), "#!/bin/sh\n");
+    const script = path.join(root, "login.sh");
+    fs.writeFileSync(
+      script,
+      '#!/bin/sh\necho "https://slack.com/oauth/v2/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback"\nsleep 5\n',
+    );
+    const res = await runPluginScriptLogin(root, script, "k-run-sh");
+    expect(res.ok).toBe(true);
+    expect(res.loginUrl).toContain("slack.com/oauth/v2/authorize");
+  });
+
+  it("returns the authorize URL printed by login.sh --no-browser", async () => {
+    const root = mkRoot();
+    fs.mkdirSync(path.join(root, ".venv", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".venv", "bin", "python"), "");
+    const script = path.join(root, "login.sh");
+    fs.writeFileSync(
+      script,
+      '#!/bin/sh\necho "visit:"\necho "https://slack.com/oauth/v2/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A8765%2Fcallback"\nsleep 5\n',
+    );
+    const res = await runPluginScriptLogin(root, script, "k-script-login");
+    expect(res.ok).toBe(true);
+    expect(res.loginUrl).toContain("slack.com/oauth/v2/authorize");
+    expect(res.callbackUrl).toBe("http://localhost:8765/callback");
   });
 });
