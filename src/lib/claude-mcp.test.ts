@@ -9,7 +9,7 @@ import {
   prepareClaudeMcpDir,
   stripTerminalEscapes,
 } from "./claude-mcp.js";
-import { extractMcpLoginUrl } from "./plugins/mcp-login.js";
+import { extractMcpLoginUrl, isMcpLoginUrlComplete } from "./plugins/mcp-login.js";
 import { createClaudeRunConfigDir } from "./run-config-dir.js";
 
 const dirs: string[] = [];
@@ -32,6 +32,24 @@ describe("stripTerminalEscapes", () => {
       "\u001b[?25hOr paste the redirect URL here: ",
     ].join("");
     expect(extractMcpLoginUrl(stripTerminalEscapes(raw))).toBe(url);
+  });
+});
+
+describe("long pty authorize URL split across chunks", () => {
+  const url = `https://auth.example.com/authorize?client_id=a&scope=${"read%3Ame+".repeat(300)}&state=s`;
+  const frame = (u: string) => `  \u001b]8;;${u}\u0007${u}\u001b]8;;\u0007\r\n`;
+  const full = `Visit this URL to authorize:\r\n${frame(url)}Waiting for authorization…\r\n`;
+
+  it("reports the URL incomplete while it ends the buffer, complete once more output follows", () => {
+    // First chunk ends inside the visible copy of the URL (after the OSC 8 target).
+    const cut = full.indexOf("\u0007") + 1 + 40;
+    const first = stripTerminalEscapes(full.slice(0, cut));
+    expect(extractMcpLoginUrl(first)).not.toBe(url);
+    expect(isMcpLoginUrlComplete(first)).toBe(false);
+
+    const all = stripTerminalEscapes(full);
+    expect(extractMcpLoginUrl(all)).toBe(url);
+    expect(isMcpLoginUrlComplete(all)).toBe(true);
   });
 });
 
