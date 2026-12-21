@@ -154,8 +154,12 @@ function ptyCommand(argv: string[]): { command: string; args: string[] } {
 /**
  * Start `claude mcp login <server.name>` for the account. Its OAuth tokens are
  * saved to the account's `claude-home/` once the process ends (see
- * `createClaudeRunConfigDir`). `stdin` stays open: Claude also accepts the
- * pasted redirect URL there.
+ * `createClaudeRunConfigDir`). `stdin` is closed: Claude also accepts the
+ * pasted redirect URL there, but the web flow forwards the OAuth callback to
+ * the login process's loopback listener, so nothing writes here. It must not
+ * be a pipe — Node hands the child a socket for stdio "pipe" on macOS, and
+ * the `script` wrapper then fails `tcgetattr` with "Operation not supported on
+ * socket", killing the login before it prints the auth URL.
  */
 export function spawnClaudeMcpLogin(
   accountDir: string,
@@ -170,7 +174,7 @@ export function spawnClaudeMcpLogin(
     child = spawn(command, args, {
       cwd,
       env: claudeEnv(accountDir, run.dir),
-      stdio: ["pipe", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
     });
   } catch (error) {
     run.dispose();
