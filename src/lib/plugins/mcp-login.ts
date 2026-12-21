@@ -67,6 +67,21 @@ export function extractMcpLoginUrl(text: string): string | undefined {
   return fallback?.[0];
 }
 
+/**
+ * True once the authorize URL in `text` is followed by more output. Process
+ * output arrives in chunks (a pty splits a long URL at 2 KB), so a URL that ends
+ * exactly at the end of the buffer may still be missing its tail.
+ */
+export function isMcpLoginUrlComplete(text: string): boolean {
+  const url = extractMcpLoginUrl(text);
+  if (!url) return false;
+  const at = text.indexOf(url);
+  return at >= 0 && at + url.length < text.length;
+}
+
+/** How long output may stay quiet after a URL that ends the buffer before it is taken as complete. */
+const URL_SETTLE_MS = 500;
+
 export function webOAuthCallbackEnabled(): boolean {
   const raw = process.env.CURSOR_BRIDGE_MCP_OAUTH_WEB_CALLBACK?.trim().toLowerCase();
   if (raw === "1" || raw === "true" || raw === "yes" || raw === "on") return true;
@@ -385,14 +400,23 @@ export async function runMcpLogin(
       return;
     }
 
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const onData = (chunk: Buffer | string) => {
       raw += chunk.toString();
-      const url = extractMcpLoginUrl(text());
-      if (url) {
-        finish({
-          ok: true,
-          hint: oauthHint(publicOrigin, url),
-        });
+      if (settleTimer) clearTimeout(settleTimer);
+      settleTimer = undefined;
+      const out = text();
+      const url = extractMcpLoginUrl(out);
+      if (!url) return;
+      const done = () => {
+        const latest = extractMcpLoginUrl(text()) ?? url;
+        finish({ ok: true, hint: oauthHint(publicOrigin, latest) });
+      };
+      if (isMcpLoginUrlComplete(out)) {
+        done();
+      } else {
+        // The URL may continue in the next chunk; take it once output goes quiet.
+        settleTimer = setTimeout(done, URL_SETTLE_MS);
       }
     };
 
