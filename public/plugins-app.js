@@ -386,8 +386,24 @@ async function loadCatalog() {
   renderCatalogPagination({ total, page, pageSize });
 }
 
+const DEPLOY_POLL_MS = 3000;
+let deployPollTimer = null;
+
+function deployBadge(st) {
+  if (!st || st.state === "deployed") return "";
+  if (st.state === "deploying") {
+    const what = st.step === "setup" ? "installing dependencies (setup.sh)" : "writing MCP config";
+    return `<span class="badge blue" style="margin-left:6px;" title="Background deploy: ${esc(what)}">deploying…</span>`;
+  }
+  return `<span class="badge red" style="margin-left:6px;" title="${esc(st.error || "")}">deploy failed</span>`;
+}
+
 async function loadInstalled() {
   const { plugins } = await api("/api/plugins/installed");
+  clearTimeout(deployPollTimer);
+  if (plugins.some((p) => p.deployStatus?.state === "deploying")) {
+    deployPollTimer = setTimeout(() => void loadInstalled().catch(() => {}), DEPLOY_POLL_MS);
+  }
   const el = $("installed-list");
   if (!plugins.length) {
     el.innerHTML = '<div class="empty">No plugins installed yet.</div>';
@@ -402,14 +418,16 @@ async function loadInstalled() {
           <strong>${esc(p.name)}</strong>
           <span class="muted-text mono"> ${esc(p.id)}</span>
           ${p.baseName && p.baseName !== p.name ? `<span class="badge muted" style="margin-left:6px;" title="Extra instance of ${esc(p.baseName)}">instance of ${esc(p.baseName)}</span>` : ""}
+          ${deployBadge(p.deployStatus)}
           <div class="muted-text" style="font-size: 12px; margin-top: 4px;">
             ${p.enabled ? "enabled" : "disabled"} · updated ${esc(p.updatedAt?.slice(0, 19) || "")}
           </div>
+          ${p.deployStatus?.state === "failed" ? `<div class="mono" style="font-size: 12px; margin-top: 4px; color: var(--red); white-space: pre-wrap;">${esc(p.deployStatus.error || "")}</div><div class="muted-text" style="font-size: 12px;">Saving the configuration, Update or Enable retries the deploy.</div>` : ""}
         </div>
         <div style="display:flex; flex-wrap: wrap; gap: 6px;">
           <button class="btn small" data-cfg="${esc(p.id)}">Configure</button>
           <button class="btn small" data-upd="${esc(p.id)}">Update</button>
-          ${p.deployed?.mcpServers?.length ? `<button class="btn small" data-inst-mp="${esc(p.marketplaceId)}" data-inst-name="${esc(p.baseName || p.name)}" title="Install another copy with its own configuration">Add instance</button>` : ""}
+          ${p.deployed?.mcpServers?.length || p.deployStatus?.mcpKeys?.length ? `<button class="btn small" data-inst-mp="${esc(p.marketplaceId)}" data-inst-name="${esc(p.baseName || p.name)}" title="Install another copy with its own configuration">Add instance</button>` : ""}
           <button class="btn small" data-toggle="${esc(p.id)}" data-en="${p.enabled ? "0" : "1"}">${p.enabled ? "Disable" : "Enable"}</button>
           <button class="btn small danger" data-un="${esc(p.id)}">Uninstall</button>
         </div>
@@ -531,7 +549,11 @@ async function addInstance(marketplaceId, name, info) {
       let n = 2;
       while (taken.has(`${name}-${n}`)) n++;
       data = {
-        instances: mine.map((p) => ({ id: p.id, name: p.name, mcpKeys: p.deployed?.mcpServers || [] })),
+        instances: mine.map((p) => ({
+          id: p.id,
+          name: p.name,
+          mcpKeys: p.deployed?.mcpServers?.length ? p.deployed.mcpServers : p.deployStatus?.mcpKeys || [],
+        })),
         suggestedName: `${name}-${n}`,
       };
     } catch (e) {

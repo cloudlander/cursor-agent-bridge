@@ -28,6 +28,7 @@ import {
   updatePlugin,
 } from "./manager.js";
 import { getMcpLoginSession } from "./mcp-login-session.js";
+import { getPluginDeployStatus } from "./deploy-status.js";
 const MAX_BODY = 1024 * 1024;
 const INSTALLED_PREFIX = "/api/plugins/installed/";
 
@@ -201,6 +202,7 @@ export async function handlePluginApi(
       const plugins = getInstalledPlugins(config).map((p) => ({
         ...p,
         config: undefined,
+        deployStatus: getPluginDeployStatus(p.id),
       }));
       return json(res, 200, { plugins });
     }
@@ -226,11 +228,11 @@ export async function handlePluginApi(
         String(body.marketplaceId ?? ""),
         String(body.name ?? ""),
         typeof body.instanceName === "string" && body.instanceName.trim()
-          ? { instanceName: body.instanceName.trim() }
-          : {},
+          ? { instanceName: body.instanceName.trim(), background: true }
+          : { background: true },
       );
       return json(res, 201, {
-        plugin: { ...plugin, config: undefined },
+        plugin: { ...plugin, config: undefined, deployStatus: getPluginDeployStatus(plugin.id) },
       });
     }
 

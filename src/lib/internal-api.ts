@@ -32,9 +32,11 @@ import { providerIdForConfigDir, getProvider } from "./providers/registry.js";
 import { getToolsSnapshot } from "./tools-manager.js";
 import { resolveWorkspace } from "./workspace.js";
 import {
+  AGENTS_MD_NAME,
   createWorkspace,
   getApiWorkspaceId,
   listWorkspaces,
+  readWorkspaceAgentsMd,
   sessionsStateDir,
   workspaceAgentDir,
   type WorkspaceRecord,
@@ -57,6 +59,7 @@ const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
 const SSE_PING_MS = 15_000;
 const JOB_PATH = /^\/internal\/agent\/jobs\/([A-Za-z0-9-]+)(\/events)?$/;
 const MCP_TOOLS_PATH = /^\/internal\/mcp\/servers\/([^/]+)\/tools(?:\/([^/]+))?$/;
+const WORKSPACE_PATH = /^\/internal\/workspaces\/([^/]+)$/;
 const MODES: readonly CursorExecutionMode[] = ["agent", "ask", "plan"];
 
 export type InternalJobStatus = "queued" | "running" | "done" | "failed" | "cancelled";
@@ -179,6 +182,39 @@ async function findWorkspace(config: BridgeConfig, wanted: string): Promise<Work
   const lower = wanted.toLowerCase();
   const byName = records.filter((row) => row.name.toLowerCase() === lower);
   return byName.length === 1 ? byName[0] : undefined;
+}
+
+/** Read-only view of a workspace; AGENTS.md content is only returned by the single-workspace route. */
+async function describeWorkspace(config: BridgeConfig, row: WorkspaceRecord, apiWorkspaceId: string) {
+  let dir: string | null = null;
+  let hasAgentsMd = false;
+  try {
+    dir = (await workspaceAgentDir(config, row.id)).dir;
+    hasAgentsMd = fs.statSync(path.join(dir, AGENTS_MD_NAME)).isFile();
+  } catch {
+    // Missing directory or file: report what is known.
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    path: dir,
+    isDefault: row.isDefault,
+    archived: row.archived === true,
+    isApiWorkspace: row.id === apiWorkspaceId,
+    createdAt: row.createdAt,
+    hasAgentsMd,
+    reviewer: row.reviewer ?? null,
+  };
+}
+
+async function readAgentsMdInfo(config: BridgeConfig, id: string): Promise<{ exists: boolean; content: string | null; error?: string }> {
+  try {
+    const { exists, content } = await readWorkspaceAgentsMd(config, id);
+    return { exists, content: exists ? content : null };
+  } catch (error) {
+    // Symlinked or oversized AGENTS.md: the file is there but is not served.
+    return { exists: true, content: null, error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /** An allowed account by full path or by its directory name. */
@@ -550,9 +586,24 @@ export function createInternalApiHandler(
 
         if (req.method === "GET" && pathname === "/internal/workspaces") {
           const records = await listWorkspaces(config);
+          const apiId = await getApiWorkspaceId(config);
           return json(res, 200, {
-            workspaces: records.map((row) => ({ id: row.id, name: row.name, isDefault: row.isDefault })),
+            workspaces: await Promise.all(records.map((row) => describeWorkspace(config, row, apiId))),
           });
+        }
+
+        const workspaceMatch = WORKSPACE_PATH.exec(pathname);
+        if (req.method === "GET" && workspaceMatch && workspaceMatch[1] !== "ensure") {
+          let wanted: string;
+          try {
+            wanted = decodeURIComponent(workspaceMatch[1]!);
+          } catch {
+            return fail(res, 400, "invalid_request", "Invalid workspace id");
+          }
+          const record = await findWorkspace(config, wanted);
+          if (!record) return fail(res, 404, "workspace_not_found", "Workspace not found");
+          const info = await describeWorkspace(config, record, await getApiWorkspaceId(config));
+          return json(res, 200, { workspace: { ...info, agentsMd: await readAgentsMdInfo(config, record.id) } });
         }
 
         if (req.method === "POST" && pathname === "/internal/workspaces/ensure") {

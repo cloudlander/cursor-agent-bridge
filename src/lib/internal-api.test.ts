@@ -342,6 +342,43 @@ describe("internal api workspaces", () => {
     const created = await call(base, "POST", "/internal/agent/jobs", { body: { prompt: "x", workspace: "cases" } });
     expect(created.body.job.workspaceId).toBe(first.body.id);
   });
+
+  it("lists every workspace with path and settings, Default included", async () => {
+    const base = await listen();
+    const made = await call(base, "POST", "/internal/workspaces/ensure", { body: { name: "cases" } });
+    const { status, body } = await call(base, "GET", "/internal/workspaces");
+    expect(status).toBe(200);
+    const def = body.workspaces.find((w: any) => w.isDefault);
+    expect(def).toMatchObject({ id: "default", path: dir, archived: false, isApiWorkspace: true, hasAgentsMd: false });
+    const row = body.workspaces.find((w: any) => w.id === made.body.id);
+    expect(row).toMatchObject({ name: "cases", isDefault: false, isApiWorkspace: false, hasAgentsMd: false, reviewer: null });
+    expect(path.isAbsolute(row.path)).toBe(true);
+    expect(row.path.endsWith(made.body.id)).toBe(true);
+    expect(row.agentsMd).toBeUndefined();
+  });
+
+  it("returns one workspace by id or name with its AGENTS.md", async () => {
+    const base = await listen();
+    const made = await call(base, "POST", "/internal/workspaces/ensure", { body: { name: "cases" } });
+    const empty = await call(base, "GET", `/internal/workspaces/${made.body.id}`);
+    expect(empty.body.workspace.agentsMd).toEqual({ exists: false, content: null });
+    fs.writeFileSync(path.join(empty.body.workspace.path, "AGENTS.md"), "# rules\n");
+    const byName = await call(base, "GET", "/internal/workspaces/cases");
+    expect(byName.status).toBe(200);
+    expect(byName.body.workspace).toMatchObject({ id: made.body.id, hasAgentsMd: true });
+    expect(byName.body.workspace.agentsMd).toEqual({ exists: true, content: "# rules\n" });
+    const def = await call(base, "GET", "/internal/workspaces/default");
+    expect(def.body.workspace).toMatchObject({ isDefault: true, path: dir });
+  });
+
+  it("answers 404 for an unknown workspace and keeps writes out of the internal API", async () => {
+    const base = await listen();
+    const missing = await call(base, "GET", "/internal/workspaces/nope");
+    expect(missing.status).toBe(404);
+    expect(missing.body.error.code).toBe("workspace_not_found");
+    expect((await call(base, "DELETE", "/internal/workspaces/default")).status).toBe(404);
+    expect((await call(base, "PATCH", "/internal/workspaces/default", { body: { name: "x" } })).status).toBe(404);
+  });
 });
 
 describe("internal api startup", () => {

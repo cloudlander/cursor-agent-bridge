@@ -103,7 +103,7 @@
 
   function schedulePoll() {
     clearTimeout(state.pollTimer);
-    const checking = state.data?.summary?.checking;
+    const checking = state.data?.summary?.checking || state.data?.summary?.deploying?.length;
     state.pollTimer = setTimeout(
       () => void refresh(),
       checking ? CHECKING_POLL_MS : POLL_MS,
@@ -290,6 +290,7 @@
     unavailable: 'Unavailable',
     auth_required: 'Authentication Required',
     disabled: 'Not approved',
+    deploying: 'Deploying…',
     unknown: 'Unknown',
   };
 
@@ -322,7 +323,7 @@
           h('span', { class: 'chat-tools-tag' }, m.source === 'plugin' ? 'plugin' : m.transport),
         ),
         h('div', { class: 'chat-tools-detail mono' }, m.detail || ''),
-        (m.status === 'unavailable' || m.status === 'auth_required') && m.statusDetail
+        (m.status === 'unavailable' || m.status === 'auth_required' || m.status === 'deploying') && m.statusDetail
           ? h('div', { class: 'chat-tools-reason' }, m.statusDetail)
           : null,
       ),

@@ -11,6 +11,7 @@ import { resolveDeployTargets, defaultCursorConfigDir } from "./plugins/deploy.j
 import { probeMcpAuth } from "./mcp-auth-probe.js";
 import { resolveMcpConfigDir, runMcpEnable } from "./plugins/mcp-enable.js";
 import { ApiError, writeFileAtomic } from "./plugins/store.js";
+import { deployStatusForMcpKey, listPluginDeployStatuses } from "./plugins/deploy-status.js";
 import {
   listWorkspaces,
   sessionsStateDir,
@@ -27,7 +28,7 @@ const MCP_CHECK_INTERVAL_MS = 5 * 60_000;
 const MCP_CHECK_FIRST_DELAY_MS = 15_000;
 const MCP_AUTH_PROBE_TIMEOUT_MS = 20_000;
 
-export type McpHealth = "ok" | "unavailable" | "auth_required" | "disabled" | "unknown";
+export type McpHealth = "ok" | "unavailable" | "auth_required" | "disabled" | "deploying" | "unknown";
 
 export type McpToolInfo = {
   name: string;
@@ -52,6 +53,8 @@ export type ToolsSummary = {
   overall: McpHealth;
   unavailable: string[];
   authRequired: string[];
+  /** Plugin MCP servers whose plugin is still being deployed (not an error). */
+  deploying: string[];
   checking: boolean;
   checkedAt: number | null;
   error?: string;
@@ -240,6 +243,8 @@ async function agentWorkspaceDirs(config: BridgeConfig): Promise<string[]> {
 
 type CheckState = {
   statuses: Map<string, ParsedStatus>;
+  /** When the check that produced `statuses` started. */
+  statusesFrom: number | null;
   checkedAt: number | null;
   checking: boolean;
   error?: string;
@@ -266,7 +271,7 @@ function checkState(configDir?: string): CheckState {
   const key = checkKey(configDir);
   let st = checks.get(key);
   if (!st) {
-    st = { statuses: new Map(), checkedAt: null, checking: false, inflight: null };
+    st = { statuses: new Map(), statusesFrom: null, checkedAt: null, checking: false, inflight: null };
     checks.set(key, st);
   }
   return st;
@@ -447,6 +452,7 @@ export function refreshMcpStatus(config: BridgeConfig, configDir?: string): Prom
   const st = checkState(configDir);
   if (st.inflight) return st.inflight;
   st.checking = true;
+  const startedAt = Date.now();
   st.inflight = (async () => {
     try {
       if (providerIdForConfigDir(configDir) === "claude" && configDir) {
@@ -454,6 +460,7 @@ export function refreshMcpStatus(config: BridgeConfig, configDir?: string): Prom
       } else {
         await checkCursor(config, st);
       }
+      st.statusesFrom = startedAt;
       st.error = undefined;
     } catch (err) {
       st.error = err instanceof Error ? err.message : String(err);
@@ -464,6 +471,22 @@ export function refreshMcpStatus(config: BridgeConfig, configDir?: string): Prom
     }
   })();
   return st.inflight;
+}
+
+/**
+ * After a plugin deploy finishes, re-check every account checked so far (the Cursor CLI at
+ * least). A check already running started before the deploy ended, so queue one after it.
+ */
+export function refreshMcpStatusAfterDeploy(config: BridgeConfig): void {
+  if (process.env.VITEST === "true") return;
+  const keys = new Set(["cursor", ...checks.keys()]);
+  for (const key of keys) {
+    const dir = key === "cursor" ? undefined : key;
+    const st = checkState(dir);
+    const again = () => void refreshMcpStatus(config, dir);
+    if (st.inflight) void st.inflight.finally(again);
+    else again();
+  }
 }
 
 /** Start the periodic background check of the Cursor CLI (once per process). */
@@ -502,20 +525,42 @@ export function listMcpTools(config: BridgeConfig, configDir?: string): McpToolI
   const check = checkState(configDir);
   const disabled = new Set(readDisabledMcps(config));
   const servers = configuredServers(config);
-  const names = new Set([...Object.keys(servers), ...check.statuses.keys(), ...disabled]);
+  const deployKeys = [...listPluginDeployStatuses().values()]
+    .filter((d) => d.state !== "deployed")
+    .flatMap((d) => d.mcpKeys);
+  const names = new Set([
+    ...Object.keys(servers),
+    ...check.statuses.keys(),
+    ...disabled,
+    ...deployKeys,
+  ]);
   const out: McpToolInfo[] = [];
   for (const name of [...names].sort()) {
     const def = servers[name];
     const { transport, detail } = def
       ? describeMcpServer(def)
       : { transport: "stdio" as const, detail: "configured outside mcp.json" };
-    const cached = check.statuses.get(name);
+    const deploy = deployStatusForMcpKey(name);
+    // A result from a check that started before the plugin finished deploying is stale.
+    const cached =
+      deploy?.finishedAt && (check.statusesFrom ?? 0) < deploy.finishedAt
+        ? undefined
+        : check.statuses.get(name);
     // Checked means approved: a server the CLI itself reports disabled is not checked.
     const enabled = !disabled.has(name) && cached?.status !== "disabled";
     let status: McpHealth = "unknown";
     let statusDetail: string | undefined;
     if (!enabled) status = "disabled";
-    else if (cached) {
+    else if (deploy?.state === "deploying") {
+      status = "deploying";
+      statusDetail =
+        deploy.step === "setup"
+          ? "Plugin is installing its dependencies (setup.sh)"
+          : "Plugin is being deployed";
+    } else if (deploy?.state === "failed") {
+      status = "unavailable";
+      statusDetail = `Plugin deploy failed: ${deploy.error ?? "unknown error"}`;
+    } else if (cached) {
       status = cached.status;
       statusDetail = cached.detail;
     } else if (check.error) statusDetail = check.error;
@@ -542,6 +587,7 @@ export function summarizeTools(mcp: McpToolInfo[], configDir?: string): ToolsSum
   const check = checkState(configDir);
   const unavailable = mcp.filter((m) => m.status === "unavailable").map((m) => m.name);
   const authRequired = mcp.filter((m) => m.status === "auth_required").map((m) => m.name);
+  const deploying = mcp.filter((m) => m.status === "deploying").map((m) => m.name);
   const known = mcp.some(
     (m) => m.status === "ok" || m.status === "unavailable" || m.status === "auth_required",
   );
@@ -552,6 +598,7 @@ export function summarizeTools(mcp: McpToolInfo[], configDir?: string): ToolsSum
     overall,
     unavailable,
     authRequired,
+    deploying,
     checking: check.checking,
     checkedAt: check.checkedAt,
     error: check.error,
