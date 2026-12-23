@@ -110,4 +110,47 @@ describe("workspace-path-rewrite", () => {
     expect(workspaceFileB64Url(mp3, false)).toMatch(/\?inline=1&kind=audio$/);
     expect(rewriteAll(`[v](${mp4})`)).toBe(`[v](${workspaceFileB64Url(mp4, true)})`);
   });
+
+  describe("<bridge-file> tags", () => {
+    it("links a tagged path under the workspace and drops the tag", () => {
+      const full = `${WS}/out/my report.pdf`;
+      expect(rewriteAll(`Saved <bridge-file>${full}</bridge-file>.`)).toBe(
+        `Saved [out/my report.pdf](${workspaceFileB64Url(full, true)}).`,
+      );
+    });
+
+    it("links tagged paths outside the roots with the full path as label", () => {
+      const full = "/tmp/exports/data_1.csv";
+      const rw = createWorkspacePathRewriter({ workspaceDir: "" });
+      expect(rw.push(`<bridge-file>${full}</bridge-file>`) + rw.flush()).toBe(
+        `[/tmp/exports/data\\_1.csv](${workspaceFileB64Url(full, true)})`,
+      );
+    });
+
+    it("keeps only the label in code, when not servable, or when relative", () => {
+      const rw = createWorkspacePathRewriter({
+        workspaceDir: WS,
+        canServe: (p) => !p.endsWith("gone.txt"),
+      });
+      const text =
+        `\`<bridge-file>${WS}/a.txt</bridge-file>\` <bridge-file>${WS}/gone.txt</bridge-file> ` +
+        "<bridge-file>rel/x.txt</bridge-file>\n```\n" +
+        `<bridge-file>${WS}/b.txt</bridge-file>\n` +
+        "```";
+      expect(rw.push(text) + rw.flush()).toBe("`a.txt` gone.txt rel/x.txt\n```\nb.txt\n```");
+    });
+
+    it("is identical regardless of chunk boundaries", () => {
+      const text = `A <bridge-file>${WS}/x/y.txt</bridge-file> B <bridge-file>/opt/z.log</bridge-file> C`;
+      const whole = rewriteAll(text);
+      expect(whole).not.toContain("bridge-file");
+      for (const n of [1, 2, 5, 11]) expect(rewriteAll(text, n)).toBe(whole);
+    });
+
+    it("emits an unclosed tag as plain text at the end of the turn", () => {
+      const rw = createWorkspacePathRewriter({ workspaceDir: "" });
+      expect(rw.push("x <bridge-file>/tmp/a")).toBe("x ");
+      expect(rw.flush()).toBe("<bridge-file>/tmp/a");
+    });
+  });
 });

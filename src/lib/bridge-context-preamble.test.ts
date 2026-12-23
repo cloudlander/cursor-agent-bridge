@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  BRIDGE_FILE_TAG_INSTRUCTION,
   buildBridgeContextPreamble,
   readHttpHeader,
 } from "./bridge-context-preamble.js";
@@ -32,7 +33,20 @@ describe("buildBridgeContextPreamble", () => {
     expect(text).toContain("/Users/me/Developer");
     expect(text).toContain("/tmp/cursor-proxy-abc");
     expect(text).toContain("temp sandbox");
-    expect(text.split("\n").length).toBe(1);
+    expect(text.split("\n")).toEqual([expect.any(String), BRIDGE_FILE_TAG_INSTRUCTION]);
+  });
+
+  it("always ends with the bridge-file tag instruction", () => {
+    const text = buildBridgeContextPreamble({
+      headers: {},
+      bridgeWorkspaceBase: "/w",
+      agentWorkspaceDir: "/w",
+      isolatedChatOnly: false,
+      cursorMode: "agent",
+      contextExtra: "extra",
+    });
+    expect(text.endsWith(`\n${BRIDGE_FILE_TAG_INSTRUCTION}`)).toBe(true);
+    expect(BRIDGE_FILE_TAG_INSTRUCTION).toContain("<bridge-file>/absolute/path</bridge-file>");
   });
 
   it("names the web-chat workspace without replacing the cwd line", () => {

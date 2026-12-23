@@ -14,6 +14,7 @@ import {
 } from "./account-pool.js";
 import { buildAgentFixedArgs } from "./agent-cmd-args.js";
 import { runAgentSync, type AgentRunResult } from "./agent-runner.js";
+import { BRIDGE_AGENT_PROMPT_SEPARATOR, BRIDGE_FILE_TAG_INSTRUCTION } from "./bridge-context-preamble.js";
 import { recordApiSession } from "./chat-store.js";
 import { isCatalogAppName, readCatalogEntry } from "./app-catalog.js";
 import type { BridgeConfig } from "./config.js";
@@ -352,7 +353,9 @@ function startJob(
         request.isolated,
         cmdArgs,
         tempDir,
-        request.prompt,
+        config.contextPreamble
+          ? `${BRIDGE_FILE_TAG_INSTRUCTION}${BRIDGE_AGENT_PROMPT_SEPARATOR}${request.prompt}`
+          : request.prompt,
         request.configDir,
         abort.signal,
       );

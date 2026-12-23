@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { writeCatalogEntry } from "./app-catalog.js";
+import { BRIDGE_AGENT_PROMPT_SEPARATOR, BRIDGE_FILE_TAG_INSTRUCTION } from "./bridge-context-preamble.js";
 import { listChatSessions } from "./chat-store.js";
 import type { BridgeConfig } from "./config.js";
 import { appsDirOf } from "./dynamic-apps.js";
@@ -129,7 +130,8 @@ describe("internal api jobs", () => {
     const job = await waitFor(base, created.body.jobId, "done");
     expect(job.output).toBe("hello");
     expect(job.model).toBe("m1");
-    expect(seen).toMatchObject({ mode: "plan", chatOnly: false, prompt: "analyze", cwd: path.resolve(dir) });
+    expect(seen).toMatchObject({ mode: "plan", chatOnly: false, cwd: path.resolve(dir) });
+    expect(seen.prompt).toBe(`${BRIDGE_FILE_TAG_INSTRUCTION}${BRIDGE_AGENT_PROMPT_SEPARATOR}analyze`);
     const list = await call(base, "GET", "/internal/agent/jobs");
     expect(list.body.jobs[0].output).toBeUndefined();
   });

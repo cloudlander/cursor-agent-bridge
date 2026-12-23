@@ -9,6 +9,7 @@ import {
   cursorProjectSlug,
   deleteSkill,
   describeMcpServer,
+  findBrokenMcpAuthFiles,
   listMcpTools,
   listSkills,
   normalizeSkillContent,
@@ -139,6 +140,20 @@ describe("tools on disk", () => {
       configDirs: [path.join(home, ".cursor")],
     });
   }
+
+  it("flags empty or truncated MCP OAuth token files", () => {
+    const cursor = path.join(home, ".cursor");
+    const proj = (n: string) => path.join(cursor, "projects", n);
+    for (const n of ["empty", "cut", "good"]) fs.mkdirSync(proj(n), { recursive: true });
+    fs.writeFileSync(path.join(proj("empty"), "mcp-auth.json"), "");
+    fs.writeFileSync(path.join(proj("cut"), "mcp-auth.json"), '{"a":{"tok');
+    fs.writeFileSync(path.join(proj("good"), "mcp-auth.json"), "{}");
+    expect(findBrokenMcpAuthFiles(cursor)).toEqual([
+      { file: path.join(proj("cut"), "mcp-auth.json"), reason: "invalid_json" },
+      { file: path.join(proj("empty"), "mcp-auth.json"), reason: "empty" },
+    ]);
+    expect(summarizeTools([]).brokenAuthFiles).toHaveLength(2);
+  });
 
   it("saves, lists, reads and deletes a custom skill", () => {
     const cfg = config();

@@ -10,6 +10,16 @@ const TOKEN_TO_END_RE = /^[^\s"'`<>()[\]{}|*,;]*$/;
 const TRAILING_PUNCT_RE = /[.:!?]+$/;
 const LOOKBEHIND_CHARS = 200;
 
+/** `<bridge-file>/abs/path</bridge-file>`: the model's explicit "this is a local file" marker. */
+export const BRIDGE_FILE_OPEN = "<bridge-file>";
+export const BRIDGE_FILE_CLOSE = "</bridge-file>";
+/** An unclosed tag is held back at most this long before it is emitted as plain text. */
+const MAX_TAG_CHARS = 4096;
+
+function escapeMarkdownLabel(s: string): string {
+  return s.replace(/([\\`*_[\]<>])/g, "\\$1");
+}
+
 export function encodeWorkspaceFileToken(fullPath: string): string {
   return Buffer.from(fullPath, "utf8").toString("base64url");
 }
@@ -66,6 +76,8 @@ export type WorkspacePathRewriter = {
  * (or the bridge workspace) lose their server prefix, and become links to
  * `/api/workspace-file/b64/<base64url(full path)>` so the Chat page can download them.
  * Code spans and fences only get the shortened path (a link would not render there).
+ * `<bridge-file>` tags are always removed; a tagged absolute path becomes a link even
+ * outside those roots when `canServe` accepts it.
  */
 export function createWorkspacePathRewriter(opts: {
   /** Session workspace dir (agent cwd), tried first. */
@@ -84,11 +96,8 @@ export function createWorkspacePathRewriter(opts: {
     }
   };
   const roots = collectRoots([opts.workspaceDir, opts.bridgeWorkspace ?? ""]);
-  if (roots.length === 0) {
-    return { push: (c) => c, flush: () => "" };
-  }
 
-  const starts: string[] = [];
+  const starts: string[] = [BRIDGE_FILE_OPEN];
   for (const r of roots) starts.push(`file://${r}/`, `\`${r}/`, `${r}/`);
 
   let pending = "";
@@ -121,6 +130,10 @@ export function createWorkspacePathRewriter(opts: {
         hold = Math.min(hold, k);
       }
     }
+    const tagAt = buf.lastIndexOf(BRIDGE_FILE_OPEN);
+    if (tagAt >= 0 && !buf.includes(BRIDGE_FILE_CLOSE, tagAt) && buf.length - tagAt < MAX_TAG_CHARS) {
+      hold = Math.min(hold, tagAt);
+    }
     return hold;
   };
 
@@ -142,11 +155,43 @@ export function createWorkspacePathRewriter(opts: {
     return null;
   };
 
+  const taggedFile = (raw: string, before: string): string => {
+    let p = raw;
+    if (p.startsWith("file://")) {
+      try {
+        p = decodeURIComponent(p.slice("file://".length));
+      } catch {
+        return raw;
+      }
+    }
+    if (!path.isAbsolute(p)) return raw;
+    const full = path.normalize(p);
+    const root = roots.find((r) => full.startsWith(`${r}/`));
+    const label = root ? full.slice(root.length + 1) : full;
+    if (fence || inline || bracket > 0 || !canServe(full)) return label;
+    if (/\]\($/.test(before)) {
+      const isImage = /!\[[^\]\n]*\]\($/.test(before) || IMAGE_EXT_RE.test(full);
+      return workspaceFileB64Url(full, !isImage);
+    }
+    return `[${escapeMarkdownLabel(label)}](${workspaceFileB64Url(full, true)})`;
+  };
+
   const transform = (seg: string): string => {
     let out = "";
     let i = 0;
     while (i < seg.length) {
       const ch = seg[i];
+
+      if (ch === "<" && seg.startsWith(BRIDGE_FILE_OPEN, i)) {
+        const from = i + BRIDGE_FILE_OPEN.length;
+        const close = seg.indexOf(BRIDGE_FILE_CLOSE, from);
+        const raw = close >= 0 ? seg.slice(from, close).trim() : "";
+        if (raw && !raw.includes("\n")) {
+          out += taggedFile(raw, (ctx + out).slice(-LOOKBEHIND_CHARS));
+          i = close + BRIDGE_FILE_CLOSE.length;
+          continue;
+        }
+      }
 
       if (ch === "\n") {
         inline = false;

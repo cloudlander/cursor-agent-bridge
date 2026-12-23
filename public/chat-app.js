@@ -431,6 +431,112 @@
     });
   }
 
+  const FILE_PREVIEW_MAX_BYTES = 512 * 1024;
+
+  /** First `max` bytes of a response as text (the rest is not downloaded). */
+  async function readTextCapped(url, max) {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    let truncated = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+      if (total > max) {
+        truncated = true;
+        await reader.cancel();
+        break;
+      }
+    }
+    const all = new Uint8Array(Math.min(total, max + 1));
+    let off = 0;
+    for (const c of chunks) {
+      if (off >= all.length) break;
+      all.set(c.subarray(0, all.length - off), off);
+      off += c.length;
+    }
+    return { text: new TextDecoder().decode(all.subarray(0, max)), truncated: truncated || total > max };
+  }
+
+  /** Small window showing a file linked from a reply; the download link stays in its header. */
+  function openFilePreview({ kind, name, lang, url, downloadUrl }) {
+    document.getElementById('chat-file-preview')?.remove();
+    const body = el('div', { class: `chat-file-preview-body chat-file-preview-${kind}` });
+    const failed = () => {
+      body.replaceChildren(el('p', { class: 'muted-text' }, 'Cannot preview this file. Use Download instead.'));
+    };
+    if (kind === 'image') {
+      body.appendChild(el('img', { src: url, alt: name, onerror: failed }));
+    } else if (kind === 'video' || kind === 'audio') {
+      body.appendChild(el(kind, { controls: true, autoplay: true, preload: 'metadata', playsinline: true, src: url, onerror: failed }));
+    } else if (kind === 'pdf') {
+      body.appendChild(el('iframe', { src: url, title: name }));
+    } else {
+      body.appendChild(el('p', { class: 'muted-text' }, 'Loading…'));
+      readTextCapped(url, FILE_PREVIEW_MAX_BYTES).then(({ text, truncated }) => {
+        const content = kind === 'markdown'
+          ? el('div', { class: 'chat-bubble', html: renderMarkdown(text) })
+          : el('pre', {}, el('code', { class: 'hljs', html: highlightCode(text, lang) }));
+        body.replaceChildren(content);
+        wireCopyButtons(content);
+        if (truncated) {
+          body.appendChild(el('p', { class: 'muted-text' }, `Showing the first ${FILE_PREVIEW_MAX_BYTES / 1024} KB. Download for the full file.`));
+        }
+      }).catch(failed);
+    }
+    const backdrop = el('div', { id: 'chat-file-preview', class: 'chat-file-preview-backdrop', role: 'dialog', 'aria-label': `Preview ${name}` });
+    const close = () => {
+      backdrop.remove();
+      document.removeEventListener('keydown', onKey);
+    };
+    const onKey = e => {
+      if (e.key === 'Escape') close();
+    };
+    document.addEventListener('keydown', onKey);
+    backdrop.addEventListener('click', e => {
+      if (e.target === backdrop) close();
+    });
+    const panel = el('div', { class: 'chat-file-preview-panel' });
+    const expandBtn = el('button', { type: 'button', class: 'btn small', 'aria-label': 'Enlarge' }, '⤢');
+    const toggleExpand = () => {
+      const on = panel.classList.toggle('expanded');
+      expandBtn.textContent = on ? '⤡' : '⤢';
+      expandBtn.title = on ? 'Shrink' : 'Enlarge';
+      expandBtn.setAttribute('aria-label', expandBtn.title);
+    };
+    expandBtn.title = 'Enlarge';
+    expandBtn.addEventListener('click', toggleExpand);
+    if (kind === 'image') body.addEventListener('click', e => {
+      if (e.target instanceof HTMLImageElement) toggleExpand();
+    });
+    const head = el('div', { class: 'chat-file-preview-head' },
+      el('span', { class: 'chat-file-preview-name mono', title: name }, name),
+      expandBtn,
+      el('a', { class: 'btn small chat-workspace-download', href: downloadUrl, target: '_blank', rel: 'noopener noreferrer' }, 'Download'),
+      el('button', { type: 'button', class: 'btn small', title: 'Close', 'aria-label': 'Close', onclick: close }, '×'),
+    );
+    panel.append(head, body);
+    backdrop.appendChild(panel);
+    document.body.appendChild(backdrop);
+  }
+
+  document.addEventListener('click', e => {
+    const btn = e.target instanceof Element ? e.target.closest('.chat-file-preview') : null;
+    if (!btn) return;
+    e.preventDefault();
+    openFilePreview({
+      kind: btn.dataset.previewKind,
+      name: btn.dataset.previewName,
+      lang: btn.dataset.previewLang,
+      url: btn.dataset.previewUrl,
+      downloadUrl: btn.dataset.previewDownload,
+    });
+  });
+
   function attachmentPreviewSrc(att) {
     if (!att) return '';
     return att.previewUrl || resolveAttachmentUrl(att);
@@ -560,8 +666,41 @@
     window.open(dl, '_blank', 'noopener,noreferrer');
   }
 
+  const BRIDGE_FILE_TAG_RE = /<bridge-file>\s*([^<\n]+?)\s*<\/bridge-file>/g;
+
+  function bridgeFileB64Url(fullPath) {
+    const bytes = new TextEncoder().encode(fullPath);
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    const token = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    return `/api/workspace-file/b64/${token}?download=1`;
+  }
+
+  /**
+   * `<bridge-file>/abs/path</bridge-file>` left in stored replies (API, internal jobs) becomes
+   * a download link; inside code it becomes the plain path. Web chat replies arrive already rewritten.
+   */
+  function rewriteBridgeFileTags(text) {
+    if (!text.includes('<bridge-file>')) return text;
+    const plain = (s) => s.replace(BRIDGE_FILE_TAG_RE, (_, p) => p);
+    let fence = false;
+    return text.split('\n').map(line => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        fence = !fence;
+        return line;
+      }
+      if (fence) return plain(line);
+      return line.split(/(`[^`]*`)/).map((part, idx) => idx % 2 ? plain(part) : part.replace(BRIDGE_FILE_TAG_RE, (_, raw) => {
+        const p = raw.replace(/^file:\/\//, '');
+        if (!p.startsWith('/')) return raw;
+        const label = p.replace(/([\\`*_[\]<>])/g, '\\$1');
+        return `[${label}](${bridgeFileB64Url(p)})`;
+      })).join('');
+    }).join('\n');
+  }
+
   function rewriteLocalPathsInMarkdown(text) {
-    let out = String(text || '').replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (match, alt, url) => {
+    let out = rewriteBridgeFileTags(String(text || '')).replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (match, alt, url) => {
       const next = toWorkspaceFileUrl(url);
       return next === url ? match : `![${alt}](${next})`;
     });
@@ -728,7 +867,15 @@
             mapped.includes('/api/workspace-file') && mapped.includes('download=1')
               ? ' class="chat-workspace-download"'
               : '';
-          return `<a href="${escapeHtml(mapped)}"${cls}${titleAttr}>${label}</a>`;
+          const anchor = `<a href="${escapeHtml(mapped)}"${cls}${titleAttr}>${label}</a>`;
+          const info = window.ChatFilePreview?.previewInfo(mapped);
+          if (!info) return anchor;
+          return (
+            `${anchor}<button type="button" class="chat-file-preview" title="Preview ${escapeHtml(info.name)}" ` +
+            `data-preview-kind="${info.kind}" data-preview-lang="${escapeHtml(info.lang)}" ` +
+            `data-preview-name="${escapeHtml(info.name)}" data-preview-url="${escapeHtml(info.previewUrl)}" ` +
+            `data-preview-download="${escapeHtml(info.downloadUrl)}">👁 Preview</button>`
+          );
         },
       },
     });

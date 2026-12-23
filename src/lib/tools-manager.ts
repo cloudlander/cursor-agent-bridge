@@ -55,7 +55,47 @@ export type ToolsSummary = {
   checking: boolean;
   checkedAt: number | null;
   error?: string;
+  /** Truncated/corrupt CLI OAuth token files; they make `agent mcp login` fail before printing a URL. */
+  brokenAuthFiles: BrokenMcpAuthFile[];
 };
+
+export type BrokenMcpAuthFile = { file: string; reason: "empty" | "invalid_json" };
+
+/**
+ * `~/.cursor/projects/<slug>/mcp-auth.json` holds the CLI's MCP OAuth tokens. An interrupted
+ * or concurrent write leaves it empty (or cut off); the CLI then dies with
+ * "Unexpected end of JSON input" on `mcp login`. Deleting the file is safe: it only
+ * stores tokens that cannot be read anyway.
+ */
+export function findBrokenMcpAuthFiles(cursorDir = defaultCursorConfigDir()): BrokenMcpAuthFile[] {
+  const out: BrokenMcpAuthFile[] = [];
+  const check = (file: string) => {
+    let text: string;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch {
+      return;
+    }
+    if (!text.trim()) {
+      out.push({ file, reason: "empty" });
+      return;
+    }
+    try {
+      JSON.parse(text);
+    } catch {
+      out.push({ file, reason: "invalid_json" });
+    }
+  };
+  check(path.join(cursorDir, "mcp-auth.json"));
+  let projects: string[] = [];
+  try {
+    projects = fs.readdirSync(path.join(cursorDir, "projects"));
+  } catch {
+    /* no projects yet */
+  }
+  for (const p of projects) check(path.join(cursorDir, "projects", p, "mcp-auth.json"));
+  return out;
+}
 
 // ───────────────────────── MCP config ─────────────────────────
 
@@ -515,6 +555,7 @@ export function summarizeTools(mcp: McpToolInfo[], configDir?: string): ToolsSum
     checking: check.checking,
     checkedAt: check.checkedAt,
     error: check.error,
+    brokenAuthFiles: providerIdForConfigDir(configDir) === "cursor" ? findBrokenMcpAuthFiles() : [],
   };
 }
 

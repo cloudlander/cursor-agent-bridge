@@ -5,6 +5,10 @@ import type { CursorExecutionMode } from "./execution-mode.js";
 /** Joins bridge preamble and user/tool prompt in chat + Anthropic handlers. */
 export const BRIDGE_AGENT_PROMPT_SEPARATOR = "\n\n---\n\n";
 
+/** Tells the model to tag local file paths; the Chat page turns tagged paths into download links. */
+export const BRIDGE_FILE_TAG_INSTRUCTION =
+  "When your answer names a file on this machine that you created, changed or want the user to open, write its absolute path as <bridge-file>/absolute/path</bridge-file> (one path per tag, nothing else inside, not in backticks or a markdown link) so the chat can offer it as a download.";
+
 export type BridgeContextPreambleInput = {
   headers: IncomingHttpHeaders;
   /** Resolved `CURSOR_BRIDGE_WORKSPACE` (absolute). */
@@ -97,6 +101,8 @@ export function buildBridgeContextPreamble(
   if (input.contextExtra?.trim()) {
     lines.push(truncate(input.contextExtra.trim(), 400));
   }
+
+  lines.push(BRIDGE_FILE_TAG_INSTRUCTION);
 
   return lines.join("\n");
 }

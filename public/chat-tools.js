@@ -464,6 +464,23 @@
     return `Checked ${ago} ago${summary.error ? ` · ${summary.error}` : ''}`;
   }
 
+  /**
+   * First thing to check when an MCP login/OAuth fails ("MCP login did not print a URL yet",
+   * "Unexpected end of JSON input"): the CLI's token file was truncated.
+   */
+  function brokenAuthBanner(files) {
+    if (!files || !files.length) return null;
+    const rm = `rm ${files.map(f => f.file).join(' ')}`;
+    return h(
+      'div',
+      { class: 'chat-tools-error' },
+      h('strong', null, 'MCP OAuth token file is corrupt. '),
+      'The CLI cannot log in to any MCP server (OAuth) until it is removed: `mcp login` fails with "Unexpected end of JSON input" and no URL is printed. The file only holds tokens that cannot be read anyway, so deleting it loses nothing. Delete it, then log in again.',
+      h('ul', null, ...files.map(f => h('li', { class: 'mono' }, `${f.file} (${f.reason === 'empty' ? 'empty' : 'invalid JSON'})`))),
+      h('pre', { class: 'mono' }, rm),
+    );
+  }
+
   let lists = null;
   let editorHost = null;
   let fileInput = null;
@@ -510,13 +527,14 @@
         h('button', { type: 'button', class: 'btn small', disabled: !!summary?.checking, onclick: () => void checkNow() }, 'Check now'),
       ),
       state.error ? h('div', { class: 'chat-tools-error' }, state.error) : null,
+      brokenAuthBanner(summary?.brokenAuthFiles),
       h('h3', { class: 'chat-tools-section' }, `MCP servers (${mcp.length})`),
       h(
         'p',
         { class: 'chat-tools-hint muted-text' },
         isClaude()
           ? 'Status is what Claude Code reports for this account (claude mcp list). Checked servers are loaded by the agent; unchecked servers are not checked and not loaded. A server that needs authentication is signed in from the Plugins page: Configure, then choose this Claude account.'
-          : 'Checked servers are approved and loaded by the agent. Unchecked servers are not approved, not checked and not loaded.',
+          : 'Checked servers are approved and loaded by the agent. Unchecked servers are not approved, not checked and not loaded. If an MCP OAuth login fails, first check for a corrupt ~/.cursor/projects/<project>/mcp-auth.json (a warning appears above); delete it and log in again.',
       ),
       mcpList,
       h(
