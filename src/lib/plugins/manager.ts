@@ -11,8 +11,9 @@ import {
 } from "./mcp-login.js";
 import { startClaudeMcpLogin } from "./mcp-login-claude.js";
 import { analyzePlugin } from "./manifest.js";
+import { appsDirOf, deleteApp } from "../dynamic-apps.js";
 import { ensureRemoteMcpClients } from "./bridge-mcp-url.js";
-import { refreshMcpStatusAfterDeploy } from "../tools-manager.js";
+import { describeMcpServer, refreshMcpStatusAfterDeploy } from "../tools-manager.js";
 import {
   clearPluginDeployStatus,
   getPluginDeployStatus,
@@ -725,10 +726,16 @@ export async function updatePlugin(config: BridgeConfig, id: string): Promise<In
 }
 
 export async function uninstallPlugin(config: BridgeConfig, id: string): Promise<void> {
+  let ownedApps: string[] = [];
   await withRegistryLock(async () => {
     const reg = readRegistry(config);
     const plugin = reg.plugins.find((p) => p.id === id);
     if (!plugin) throw new ApiError(404, "plugin not installed");
+    // Instances are MCP-only copies; the apps belong to the base plugin.
+    if (!isPluginInstance(plugin)) {
+      const root = installDir(config, id);
+      if (fs.existsSync(root)) ownedApps = analyzePlugin(root).ownedApps;
+    }
     undeployPlugin(plugin, config);
     fs.rmSync(installDir(config, id), { recursive: true, force: true });
     reg.plugins = reg.plugins.filter((p) => p.id !== id);
@@ -739,6 +746,14 @@ export async function uninstallPlugin(config: BridgeConfig, id: string): Promise
     writeRegistry(config, reg);
   });
   clearPluginDeployStatus(id);
+  const appsDir = appsDirOf(config);
+  for (const name of ownedApps) {
+    try {
+      await deleteApp(appsDir, name);
+    } catch (e) {
+      console.error(`plugin ${id}: could not remove app "${name}": ${(e as Error).message}`);
+    }
+  }
 }
 
 /** A failed background deploy is retried after a change that may fix it (config, update, enable). */
@@ -824,7 +839,12 @@ export function getPluginDetail(config: BridgeConfig, id: string) {
     },
     variables: contents ? listConfigVariables(contents) : [],
     fields: contents ? listConfigFields(contents) : [],
-    mcpServerNames: contents ? Object.keys(contents.mcpServers) : [],
+    mcpServers: contents
+      ? Object.entries(contents.mcpServers).map(([name, def]) => ({
+          name,
+          transport: describeMcpServer(def).transport,
+        }))
+      : [],
     skills: contents?.skills.map((s) => ({ name: s.name, dirName: s.dirName })) ?? [],
     hasHooks: contents?.hasHooks ?? false,
   };
