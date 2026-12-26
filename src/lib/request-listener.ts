@@ -2,9 +2,15 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 
 import type { BridgeConfig } from "./config.js";
+import { CursorCliModelsError } from "./cursor-cli.js";
+import {
+  anthropicErrorBody,
+  openAiErrorBody,
+  type AgentFailure,
+} from "./handlers/agent-failure.js";
 import type { AcpModelCacheRef } from "./acp-model-catalog.js";
 import type { ModelCacheRef } from "./handlers/models.js";
-import { enforceBridgeApiKeyIfRequired } from "./bridge-api-auth.js";
+import { bridgeApiKeyFailure } from "./bridge-api-auth.js";
 import { handleHealth } from "./handlers/health.js";
 import {
   createModelCacheRef,
@@ -23,7 +29,11 @@ import {
 import { handleAnthropicCountTokens } from "./handlers/anthropic-count-tokens.js";
 import { json, readBody } from "./http.js";
 import { applyBridgeIncomingPath } from "./bridge-incoming-path.js";
-import { appendSessionLine, logIncoming } from "./request-log.js";
+import {
+  appendSessionError,
+  appendSessionLine,
+  logIncoming,
+} from "./request-log.js";
 import type { ToolSessionRegistry } from "./tool-session-registry.js";
 
 export type BridgeServerOptions = {
@@ -35,6 +45,96 @@ export type BridgeRequestRuntime = {
   toolSessions: ToolSessionRegistry;
 };
 
+type ModelApi = {
+  /** Every model API handler takes the same argument shape. */
+  handle: (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    ctx: any,
+    rawBody: string,
+    method: string,
+    pathname: string,
+    remoteAddress: string,
+  ) => Promise<void>;
+  /** A failure as the API's clients parse it. */
+  errorBody: (failure: AgentFailure) => unknown;
+};
+
+/**
+ * The model APIs: POST routes that take a JSON body and run an agent turn.
+ * A refused API key and an error a handler throws are answered in the API's
+ * error shape.
+ */
+const MODEL_APIS = new Map<string, ModelApi>([
+  [
+    "/v1/chat/completions",
+    { handle: handleChatCompletions, errorBody: openAiErrorBody },
+  ],
+  ["/v1/responses", { handle: handleResponses, errorBody: openAiErrorBody }],
+  [
+    "/v1/messages",
+    { handle: handleAnthropicMessages, errorBody: anthropicErrorBody },
+  ],
+  ["/v1/completions", { handle: handleCompletions, errorBody: openAiErrorBody }],
+]);
+
+/** The error shape of the proxy's own routes, such as /v1/models. */
+function proxyErrorBody(failure: AgentFailure) {
+  return { error: { message: failure.message, code: failure.code } };
+}
+
+/** What the client hears about an error nothing else answered. */
+const INTERNAL_FAILURE: AgentFailure = {
+  status: 500,
+  code: "internal_error",
+  message: "The proxy could not handle the request. See server logs for details.",
+};
+
+/**
+ * A thrown error as the client sees it, and the detail that stays in the
+ * server logs. A thrown error's own text can hold CLI output or paths on the
+ * proxy host, so the client sees it only when its type promises a
+ * client-safe message.
+ */
+function describeThrown(error: unknown): {
+  failure: AgentFailure;
+  detail: string;
+  stack?: string;
+} {
+  if (error instanceof CursorCliModelsError) {
+    // The code of a failed agent run: either way the Cursor CLI is unusable,
+    // and only the proxy's operator can fix it.
+    return {
+      failure: { status: 500, code: "cursor_cli_error", message: error.message },
+      detail: error.diagnostics,
+    };
+  }
+  if (error instanceof Error) {
+    return { failure: INTERNAL_FAILURE, detail: error.message, stack: error.stack };
+  }
+  return { failure: INTERNAL_FAILURE, detail: String(error) };
+}
+
+/**
+ * The failure for a model API body that is not JSON, which makes the
+ * handler throw on its first line. That is the client's mistake, so it gets
+ * a 400 with the parser's reason, which quotes only the body. The listener
+ * checks this only after a handler threw, so a good body is parsed once.
+ */
+function invalidJsonBody(rawBody: string): AgentFailure | undefined {
+  try {
+    JSON.parse(rawBody || "{}");
+    return undefined;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      status: 400,
+      code: "invalid_json",
+      message: `Could not parse the request body as JSON: ${reason}`,
+    };
+  }
+}
+
 export function createRequestListener(
   opts: BridgeServerOptions,
   runtime: BridgeRequestRuntime,
@@ -43,6 +143,12 @@ export function createRequestListener(
   const modelCacheRef: ModelCacheRef = createModelCacheRef();
   const acpModelCacheRef: AcpModelCacheRef = createAcpModelCacheRef();
   const lastRequestedModelRef: { current?: string } = {};
+  const apiCtx = {
+    config,
+    lastRequestedModelRef,
+    modelCacheRef,
+    toolSessions: runtime.toolSessions,
+  };
 
   return async (req: http.IncomingMessage, res: http.ServerResponse) => {
     const protocol = config.tlsCertPath && config.tlsKeyPath ? "https" : "http";
@@ -65,10 +171,7 @@ export function createRequestListener(
       }
       return;
     }
-    if (
-      pathPhase.kind === "bootstrap" ||
-      pathPhase.kind === "not_found"
-    ) {
+    if (pathPhase.kind === "bootstrap" || pathPhase.kind === "not_found") {
       return;
     }
 
@@ -77,6 +180,10 @@ export function createRequestListener(
       `${protocol}://${req.headers.host || "localhost"}`,
     );
     pathname = urlAfter.pathname;
+
+    const api = method === "POST" ? MODEL_APIS.get(pathname) : undefined;
+    const errorBody = api?.errorBody ?? proxyErrorBody;
+    let rawBody: string | undefined;
 
     // Skip request logging for the admin dashboard's own traffic
     // (status/log/stats polls, asset loads, control actions). These are
@@ -147,7 +254,11 @@ export function createRequestListener(
         return;
       }
 
-      if (!enforceBridgeApiKeyIfRequired(req, res, config, pathname)) {
+      const keyFailure = config.requiredKey
+        ? bridgeApiKeyFailure(req, config, pathname)
+        : undefined;
+      if (keyFailure) {
+        json(res, keyFailure.status, errorBody(keyFailure));
         return;
       }
 
@@ -161,84 +272,15 @@ export function createRequestListener(
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/completions") {
-        const raw = await readBody(req);
-        await handleCompletions(
-          req,
-          res,
-          {
-            config,
-            lastRequestedModelRef,
-            modelCacheRef,
-          },
-          raw,
-          method,
-          pathname,
-          remoteAddress,
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/v1/chat/completions") {
-        const raw = await readBody(req);
-        await handleChatCompletions(
-          req,
-          res,
-          {
-            config,
-            lastRequestedModelRef,
-            modelCacheRef,
-            toolSessions: runtime.toolSessions,
-          },
-          raw,
-          method,
-          pathname,
-          remoteAddress,
-        );
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/v1/responses") {
-        const raw = await readBody(req);
-        await handleResponses(
-          req,
-          res,
-          {
-            config,
-            lastRequestedModelRef,
-            modelCacheRef,
-            toolSessions: runtime.toolSessions,
-          },
-          raw,
-          method,
-          pathname,
-          remoteAddress,
-        );
+      if (api) {
+        rawBody = await readBody(req);
+        await api.handle(req, res, apiCtx, rawBody, method, pathname, remoteAddress);
         return;
       }
 
       if (req.method === "POST" && pathname === "/v1/messages/count_tokens") {
         const raw = await readBody(req);
         handleAnthropicCountTokens(res, raw);
-        return;
-      }
-
-      if (req.method === "POST" && pathname === "/v1/messages") {
-        const raw = await readBody(req);
-        await handleAnthropicMessages(
-          req,
-          res,
-          {
-            config,
-            lastRequestedModelRef,
-            modelCacheRef,
-            toolSessions: runtime.toolSessions,
-          },
-          raw,
-          method,
-          pathname,
-          remoteAddress,
-        );
         return;
       }
 
@@ -253,23 +295,25 @@ export function createRequestListener(
         json(res, 404, { error: { message: "Not found", code: "not_found" } });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error(`[${new Date().toISOString()}] Proxy error: ${msg}`);
-      if (err instanceof Error && err.stack) {
-        console.error(err.stack);
-      }
-      try {
-        fs.appendFileSync(
-          config.sessionsLogPath,
-          `${new Date().toISOString()} ERROR ${method} ${pathname} ${remoteAddress} ${msg.slice(0, 200).replace(/\n/g, " ")}\n`,
+      let failure = rawBody === undefined ? undefined : invalidJsonBody(rawBody);
+      if (!failure) {
+        const thrown = describeThrown(err);
+        failure = thrown.failure;
+        console.error(
+          `[${new Date().toISOString()}] Proxy error (${failure.code}): ${thrown.detail}`,
         );
-      } catch {
-        /* ignore */
+        if (thrown.stack) console.error(thrown.stack);
+        appendSessionError(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          failure.code,
+          thrown.detail,
+        );
       }
       if (!res.headersSent) {
-        json(res, 500, {
-          error: { message: msg, code: "internal_error" },
-        });
+        json(res, failure.status, errorBody(failure));
       } else {
         res.end();
       }

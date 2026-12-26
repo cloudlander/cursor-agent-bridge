@@ -1,41 +1,33 @@
 /**
  * ACP (Agent Client Protocol) client for Cursor CLI.
- * Spawns `agent acp` and communicates via JSON-RPC over stdio.
+ * One `agent acp` child per prompt, run on the shared AcpConnection (same
+ * as the tool path) and reported the way the CLI path reports a run: exit
+ * code, server-side stderr and, when the proxy knows why the turn failed, a
+ * client-safe reason.
  * See https://cursor.com/docs/cli/acp and https://agentclientprotocol.com/
  */
 
-import * as readline from "node:readline";
-import { spawn } from "node:child_process";
 import { debuglog } from "node:util";
 
-import { isAcpServerStatusChunk, type AcpMcpServer } from "./acp-connection.js";
-
 import {
+  AcpChildExitError,
+  AcpConnection,
+  appendAcpFailure,
   permissionOption,
-  type AcpPermissionParams,
+  type AcpMcpServer,
+  type AcpAvailableModel,
 } from "./acp-connection.js";
 import {
   parseAcpPromptResultUsage,
   parseAcpUsageUpdate,
   type ContextWindowUsage,
 } from "./acp-context-usage.js";
-import {
-  ACP_CLIENT_CAPABILITIES,
-  acpFailureText,
-  configureAcpSessionModel,
-  formatAcpRpcError,
-  type AcpModelOptions,
-  type AcpModelPlan,
-  type AcpSessionModelState,
-} from "./acp-model.js";
+import { acpFailureText, type AcpModelOptions } from "./acp-model.js";
 import {
   acpArgsIncludeModel,
   matchCliModelToAcpCatalog,
   shouldRejectUnresolvedAcpModel,
 } from "./acp-model-match.js";
-import { buildAcpSpawnEnv } from "./acp-spawn.js";
-import { trackChildProcess } from "./process.js";
-import { DETACH_CHILDREN, killProcessTree } from "./process-tree-kill.js";
 
 const debugAcp = debuglog("cursor-api-proxy:acp");
 
@@ -98,11 +90,21 @@ export type AcpRunOptions = AcpModelOptions & {
   autoApprovePermissions?: boolean;
 };
 
-export type AcpSyncResult = {
+export type AcpStreamResult = {
   code: number;
+  /** Raw CLI stderr plus proxy diagnostics; for server logs only. */
+  stderr: string;
+  /**
+   * Why the proxy aborted the turn (model selection, an ACP JSON-RPC error,
+   * a request timeout). Never raw CLI output, so callers may show it to
+   * clients the way the tool path already does.
+   */
+  error?: string;
+};
+
+export type AcpSyncResult = AcpStreamResult & {
   /** Assistant message text only (never includes agent_thought_chunk). */
   stdout: string;
-  stderr: string;
   /**
    * Concatenated agent_thought_chunk text for this turn.
    * Present when any thought arrived; callers decide drop vs reasoning_content.
@@ -110,164 +112,167 @@ export type AcpSyncResult = {
   reasoning?: string;
 };
 
-export type AcpStreamResult = {
-  code: number;
-  stderr: string;
+export type { AcpAvailableModel } from "./acp-connection.js";
+export { extractAcpUpdateText } from "./acp-connection.js";
+
+/** Reported when the whole turn outlives `timeoutMs`, as timeout(1) does. */
+const TIMEOUT_EXIT_CODE = 124;
+
+type TurnOutput = {
+  onText: (text: string) => void;
+  /** Thought chunks; omitted when the caller drops them. */
+  onThought?: (text: string) => void;
+  onContextWindowUsage?: (usage: ContextWindowUsage) => void;
 };
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+/**
+ * Spawn, set up the session, send one prompt and settle once: on the prompt
+ * reply, a failed step, the child's exit, `timeoutMs`, or a spawn error
+ * (which rejects, as before). Abort kills the child with SIGTERM and lets
+ * its exit settle the turn.
+ */
+function runAcpTurn(
+  command: string,
+  args: string[],
+  prompt: AcpPromptInput,
+  opts: AcpRunOptions,
+  output: TurnOutput,
+): Promise<AcpStreamResult> {
+  const blocks = normalizeAcpPrompt(prompt);
+  return new Promise((resolve, reject) => {
+    const connection = new AcpConnection(command, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      spawnOptions: opts.spawnOptions,
+      requestTimeoutMs: opts.requestTimeoutMs,
+      rawDebug: opts.rawDebug,
+      onAgentTextChunk: output.onText,
+      onAgentThoughtChunk: output.onThought,
+      onSessionUpdate: (update) => {
+        const usage = parseAcpUsageUpdate(update);
+        if (usage) output.onContextWindowUsage?.(usage);
+      },
+      onPermission: (params) =>
+        opts.autoApprovePermissions
+          ? permissionOption(params, "allow_once")
+          : permissionOption(params, "reject_once"),
+      // The diagnostics go back in `stderr`, which callers log (logAgentError).
+      logUnexpectedExit: false,
+    });
 
-type AcpParsedMsg = {
-  id?: number;
-  method?: string;
-  params?: { update?: { sessionUpdate?: string; content?: { text?: string } } };
-  result?: unknown;
-  error?: { message?: string };
-};
+    let settled = false;
+    const onAbort = () => connection.kill("SIGTERM");
+    const timer =
+      opts.timeoutMs > 0
+        ? setTimeout(
+            () => finish(TIMEOUT_EXIT_CODE, connection.stderr),
+            opts.timeoutMs,
+          )
+        : undefined;
 
-/** Normalise CRLF / stray CR so JSON-RPC lines parse on Windows (avoids silent hangs). */
-function parseAcpStdoutLine(line: string): AcpParsedMsg | null {
-  const t = line.replace(/\r$/, "").trim();
-  if (!t) return null;
-  try {
-    return JSON.parse(t) as AcpParsedMsg;
-  } catch {
-    return null;
-  }
-}
+    function settle(): boolean {
+      if (settled) return false;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
+      return true;
+    }
 
-/** Extract text payload from an ACP session/update content field. */
-export function extractAcpUpdateText(
-  content:
-    | { text?: string }
-    | Array<{ content?: { text?: string }; text?: string }>
-    | undefined
-    | null,
-): string {
-  if (
-    typeof content === "object" &&
-    content !== null &&
-    !Array.isArray(content) &&
-    typeof (content as { text?: string }).text === "string"
-  ) {
-    return (content as { text: string }).text;
-  }
-  if (Array.isArray(content)) {
-    return content
-      .map((c: { content?: { text?: string }; text?: string }) =>
-        typeof c?.content?.text === "string"
-          ? c.content.text
-          : typeof c?.text === "string"
-            ? c.text
-            : "",
+    function finish(code: number, stderr: string, error?: string): void {
+      if (!settle()) return;
+      void connection.close();
+      resolve({ code, stderr, ...(error ? { error } : {}) });
+    }
+
+    connection.child.once("error", (error) => {
+      if (settle()) reject(error);
+    });
+
+    if (opts.signal) {
+      if (opts.signal.aborted) onAbort();
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    connection
+      .openSession(opts)
+      .then((sessionId) =>
+        connection.prompt(sessionId, blocks),
       )
-      .join("");
-  }
-  return "";
+      .then(
+        (result) => {
+          const usage = parseAcpPromptResultUsage(result as Record<string, unknown> | undefined, opts.model);
+          if (usage) output.onContextWindowUsage?.(usage);
+          finish(0, connection.stderr);
+        },
+        (error: unknown) => {
+          if (error instanceof AcpChildExitError) {
+            // Raw CLI output stays in server-side stderr, never in `error`.
+            // A clean exit keeps the plain stderr, as it always has.
+            finish(
+              error.exitCode,
+              error.exitCode !== 0 ? error.diagnostics : connection.stderr,
+            );
+            return;
+          }
+          finish(
+            1,
+            appendAcpFailure(connection.stderr, error),
+            acpFailureText(error) || undefined,
+          );
+        },
+      );
+  });
 }
 
 /**
- * Handle ACP server→client notifications (session/update chunks, permissions, cursor/*).
- * Returns true if the message was consumed as a notification.
- *
- * Thought and message are separate channels: callers must not mix them into content.
+ * Run a single prompt via ACP and return the full response (sync).
+ * Uses pre-resolved command + args (e.g. node + script on Windows) to avoid spawn EINVAL and DEP0190.
  */
-function handleAcpNotification(
-  msg: AcpParsedMsg,
-  opts: {
-    rawDebug?: boolean;
-    autoApprovePermissions?: boolean;
-    stdin: NodeJS.WritableStream | null | undefined;
-    onAgentTextChunk?: (text: string) => void;
-    onAgentThoughtChunk?: (text: string) => void;
-    onContextWindowUsage?: (usage: ContextWindowUsage) => void;
-  },
-): boolean {
-  if (msg.method === "session/update") {
-    const update = (msg.params?.update ?? msg.params) as {
-      sessionUpdate?: string;
-      content?: { text?: string } | Array<{ content?: { text?: string }; text?: string }>;
-    } | undefined;
-    const usageHit = parseAcpUsageUpdate(
-      update as Record<string, unknown> | undefined,
-    );
-    if (usageHit) {
-      opts.onContextWindowUsage?.(usageHit);
-    }
-    const content = update?.content;
-    const text = extractAcpUpdateText(content);
-    const sessionUpdate = update?.sessionUpdate;
-    if (sessionUpdate === "agent_message_chunk" && text) {
-      if (isAcpServerStatusChunk(update)) {
-        debugAcp("MCP server status: %s", text.trim());
-      } else {
-        opts.onAgentTextChunk?.(text);
-      }
-    } else if (sessionUpdate === "agent_thought_chunk" && text) {
-      opts.onAgentThoughtChunk?.(text);
-    } else if (
-      sessionUpdate &&
-      sessionUpdate !== "agent_thought_chunk" &&
-      sessionUpdate !== "usage_update" &&
-      sessionUpdate !== "available_commands_update" &&
-      sessionUpdate !== "tool_call" &&
-      sessionUpdate !== "tool_call_update"
-    ) {
-      debugAcp(
-        "session/update (unhandled): %s",
-        JSON.stringify({
-          sessionUpdate,
-          hasContent: !!content,
-          contentKeys: content && typeof content === "object" && !Array.isArray(content) ? Object.keys(content) : [],
-        }),
-      );
-    }
-    return true;
+export async function runAcpSync(
+  command: string,
+  args: string[],
+  prompt: AcpPromptInput,
+  opts: AcpRunOptions,
+): Promise<AcpSyncResult> {
+  let text = "";
+  let thought = "";
+  const result = await runAcpTurn(command, args, prompt, opts, {
+    onText: (chunk) => {
+      text += chunk;
+    },
+    onThought: (chunk) => {
+      thought += chunk;
+    },
+  });
+  if (result.code === 0 && text.length === 0) {
+    debugAcp("ACP sync: no content accumulated; stderr tail: %s", result.stderr.slice(-500));
   }
-
-  if (msg.method === "session/request_permission") {
-    if (msg.id != null && opts.stdin) {
-      const params = (msg.params ?? {}) as AcpPermissionParams;
-      const optionId = opts.autoApprovePermissions
-        ? permissionOption(params, "allow_once")
-        : permissionOption(params, "reject_once");
-      respond(opts.stdin, msg.id, {
-        outcome: { outcome: "selected", optionId },
-      });
-    }
-    return true;
-  }
-
-  if (msg.id != null && msg.method && opts.stdin) {
-    const method = String(msg.method);
-    if (method.startsWith("cursor/")) {
-      const params = msg.params as Record<string, unknown> | undefined;
-      if (method === "cursor/ask_question" && params?.options && Array.isArray(params.options)) {
-        const options = params.options as Array<{ id?: string; label?: string }>;
-        const first = options[0];
-        console.warn(
-          "[cursor-api-proxy:acp] cursor/ask_question auto-selecting first option: id=%s (total=%d)",
-          first?.id ?? "(none)",
-          options.length,
-        );
-        respond(opts.stdin, msg.id, { selectedId: first?.id ?? "" });
-      } else if (method === "cursor/create_plan") {
-        respond(opts.stdin, msg.id, { approved: true });
-      } else {
-        console.warn(
-          "[cursor-api-proxy:acp] auto-responding to unknown %s with empty result",
-          method,
-        );
-        respond(opts.stdin, msg.id, {});
-      }
-      return true;
-    }
-  }
-
-  return false;
+  const reasoning = thought.trim();
+  return {
+    ...result,
+    stdout: text.trim(),
+    ...(reasoning ? { reasoning } : {}),
+  };
 }
 
-export type AcpAvailableModel = { modelId: string; name: string };
+/**
+ * Run a single prompt via ACP and stream response chunks via onChunk.
+ */
+export function runAcpStream(
+  command: string,
+  args: string[],
+  prompt: AcpPromptInput,
+  opts: AcpRunOptions,
+  onChunk: (text: string) => void,
+  onThoughtChunk?: (text: string) => void,
+  onContextWindowUsage?: (usage: ContextWindowUsage) => void,
+): Promise<AcpStreamResult> {
+  return runAcpTurn(command, args, prompt, opts, {
+    onText: onChunk,
+    onThought: onThoughtChunk,
+    onContextWindowUsage,
+  });
+}
 
 /**
  * Map OpenAI-style display name to Cursor ACP `modelId` (e.g. `composer-2` → `composer-2[fast=true]`).
@@ -297,527 +302,3 @@ export function resolveAcpModelConfigValue(
 }
 
 export { acpArgsIncludeModel, shouldRejectUnresolvedAcpModel };
-
-/** Pick the session model through the decision the tool path shares. */
-function configureAcpModel(
-  stdin: NodeJS.WritableStream,
-  nextId: { current: number },
-  pending: Map<
-    number,
-    {
-      resolve: (value: unknown) => void;
-      reject: (err: Error) => void;
-      timerId?: ReturnType<typeof setTimeout>;
-    }
-  >,
-  requestTimeoutMs: number,
-  sessionId: string,
-  request: AcpModelOptions,
-  session: AcpSessionModelState,
-): Promise<AcpModelPlan> {
-  return configureAcpSessionModel(request, session, (configId, value) =>
-    sendRequest(
-      stdin,
-      nextId,
-      "session/set_config_option",
-      { sessionId, configId, value },
-      pending,
-      requestTimeoutMs,
-    ),
-  );
-}
-
-function setAcpSessionMode(
-  stdin: NodeJS.WritableStream,
-  nextId: { current: number },
-  pending: Map<
-    number,
-    {
-      resolve: (value: unknown) => void;
-      reject: (err: Error) => void;
-      timerId?: ReturnType<typeof setTimeout>;
-    }
-  >,
-  requestTimeoutMs: number,
-  sessionId: string,
-  modeId: string | undefined,
-): Promise<unknown> {
-  if (!modeId) return Promise.resolve(undefined);
-  debugAcp("ACP step: session/set_mode %s", modeId);
-  return sendRequest(
-    stdin,
-    nextId,
-    "session/set_mode",
-    { sessionId, modeId },
-    pending,
-    requestTimeoutMs,
-  );
-}
-
-function sendRequest(
-  stdin: NodeJS.WritableStream,
-  nextId: { current: number },
-  method: string,
-  params: object,
-  pending: Map<
-    number,
-    { resolve: (value: unknown) => void; reject: (err: Error) => void; timerId?: ReturnType<typeof setTimeout> }
-  >,
-  requestTimeoutMs: number = DEFAULT_REQUEST_TIMEOUT_MS,
-): Promise<unknown> {
-  const id = nextId.current++;
-  const line =
-    JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-  stdin.write(line, "utf8");
-  return new Promise((resolve, reject) => {
-    let timerId: ReturnType<typeof setTimeout> | undefined;
-    if (requestTimeoutMs > 0) {
-      timerId = setTimeout(() => {
-        if (pending.has(id)) {
-          pending.delete(id);
-          reject(new Error(`ACP ${method} timed out after ${requestTimeoutMs}ms`));
-        }
-      }, requestTimeoutMs);
-    }
-    pending.set(id, {
-      resolve: (v) => {
-        if (timerId) clearTimeout(timerId);
-        resolve(v);
-      },
-      reject: (e) => {
-        if (timerId) clearTimeout(timerId);
-        reject(e);
-      },
-      timerId,
-    });
-  });
-}
-
-function respond(stdin: NodeJS.WritableStream, id: number, result: object): void {
-  const line = JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n";
-  stdin.write(line, "utf8");
-}
-
-/**
- * Run a single prompt via ACP and return the full response (sync).
- * Uses pre-resolved command + args (e.g. node + script on Windows) to avoid spawn EINVAL and DEP0190.
- */
-export function runAcpSync(
-  command: string,
-  args: string[],
-  prompt: AcpPromptInput,
-  opts: AcpRunOptions,
-): Promise<AcpSyncResult> {
-  const promptBlocks = normalizeAcpPrompt(prompt);
-  const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: opts.cwd,
-      env: buildAcpSpawnEnv(opts.env),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsVerbatimArguments: opts.spawnOptions?.windowsVerbatimArguments,
-      detached: DETACH_CHILDREN,
-    });
-
-    trackChildProcess(child);
-
-    let stderr = "";
-    let accumulated = "";
-    let accumulatedThought = "";
-    let resolved = false;
-
-    const onAbort = () => {
-      killProcessTree(child, "SIGTERM");
-    };
-    if (opts.signal) {
-      if (opts.signal.aborted) onAbort();
-      else opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    const finish = (code: number) => {
-      if (resolved) return;
-      resolved = true;
-      opts.signal?.removeEventListener("abort", onAbort);
-      const exitErr = new Error(`ACP child exited with code ${code}`);
-      for (const [id, waiter] of Array.from(pending.entries())) {
-        pending.delete(id);
-        if (waiter.timerId) clearTimeout(waiter.timerId);
-        waiter.reject(exitErr);
-      }
-      try {
-        child.stdin?.end();
-      } catch {
-        /* ignore */
-      }
-      killProcessTree(child, "SIGKILL");
-      const reasoning = accumulatedThought.trim();
-      // Permission logs are written to the stderr pipe just before the stdout
-      // line that completes the prompt. Publish after this poll so the data
-      // listener has appended them.
-      setImmediate(() => {
-        resolve({
-          code,
-          stdout: accumulated.trim(),
-          stderr: stderr.trim(),
-          ...(reasoning ? { reasoning } : {}),
-        });
-      });
-    };
-
-    const timeout =
-      opts.timeoutMs > 0
-        ? setTimeout(() => {
-            finish(124); // timeout exit code
-          }, opts.timeoutMs)
-        : undefined;
-
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => (stderr += chunk));
-
-    const nextId = { current: 1 };
-    const pending = new Map<
-      number,
-      { resolve: (value: unknown) => void; reject: (err: Error) => void; timerId?: ReturnType<typeof setTimeout> }
-    >();
-
-    const rl = readline.createInterface({ input: child.stdout! });
-    rl.on("line", (line: string) => {
-      try {
-        if (opts.rawDebug) {
-          debugAcp("ACP raw: %s", line);
-        }
-        const msg = parseAcpStdoutLine(line);
-        if (!msg) return;
-
-        if (msg.id != null && (msg.result !== undefined || msg.error !== undefined)) {
-          const reqId = typeof msg.id === "number" ? msg.id : Number(msg.id);
-          const waiter = Number.isFinite(reqId) ? pending.get(reqId) : undefined;
-          if (waiter) {
-            pending.delete(reqId);
-            if (msg.error) {
-              waiter.reject(new Error(formatAcpRpcError(msg.error)));
-            } else {
-              waiter.resolve(msg.result);
-            }
-          }
-          return;
-        }
-
-        handleAcpNotification(msg, {
-          autoApprovePermissions: opts.autoApprovePermissions,
-          stdin: child.stdin,
-          onAgentTextChunk: (text) => {
-            accumulated += text;
-          },
-          onAgentThoughtChunk: (text) => {
-            accumulatedThought += text;
-          },
-        });
-      } catch {
-        /* ignore notification handler errors */
-      }
-    });
-
-    child.on("error", (err) => {
-      if (timeout) clearTimeout(timeout);
-      opts.signal?.removeEventListener("abort", onAbort);
-      if (!resolved) {
-        resolved = true;
-        reject(err);
-      }
-    });
-
-    child.on("close", (code) => {
-      if (timeout) clearTimeout(timeout);
-      finish(code ?? 1);
-    });
-
-    const run = async () => {
-      if (!child.stdin) {
-        finish(1);
-        return;
-      }
-      try {
-        debugAcp("ACP step: initialize");
-        await sendRequest(child.stdin, nextId, "initialize", {
-          protocolVersion: 1,
-          clientCapabilities: ACP_CLIENT_CAPABILITIES,
-          clientInfo: { name: "cursor-api-proxy", version: "0.1.0" },
-        }, pending, requestTimeoutMs);
-
-        if (!opts.skipAuthenticate) {
-          debugAcp("ACP step: authenticate");
-          await sendRequest(child.stdin, nextId, "authenticate", {
-            methodId: opts.authMethodId || "cursor_login",
-          }, pending, requestTimeoutMs);
-        } else {
-          debugAcp("ACP step: authenticate (skipped, pre-authenticated)");
-        }
-
-        debugAcp("ACP step: session/new");
-        const sessionResult = (await sendRequest(
-          child.stdin,
-          nextId,
-          "session/new",
-          { cwd: opts.cwd, mcpServers: opts.mcpServers ?? [] },
-          pending,
-          requestTimeoutMs,
-        )) as ({ sessionId?: string } & AcpSessionModelState) | undefined;
-        const sessionId = sessionResult?.sessionId;
-        if (!sessionId) {
-          finish(1);
-          return;
-        }
-
-        await configureAcpModel(
-          child.stdin,
-          nextId,
-          pending,
-          requestTimeoutMs,
-          sessionId,
-          opts,
-          sessionResult,
-        );
-        await setAcpSessionMode(
-          child.stdin,
-          nextId,
-          pending,
-          requestTimeoutMs,
-          sessionId,
-          opts.sessionModeId,
-        );
-
-        debugAcp("ACP step: session/prompt");
-        await sendRequest(child.stdin, nextId, "session/prompt", {
-          sessionId,
-          prompt: promptBlocks,
-        }, pending, requestTimeoutMs);
-        if (accumulated.length === 0) {
-          debugAcp("ACP sync: no content accumulated; stderr tail: %s", stderr.slice(-500));
-        }
-        finish(0);
-      } catch (err) {
-        stderr = acpFailureText(err)
-          ? stderr.trim()
-            ? `${stderr.trim()}\n${acpFailureText(err)}`
-            : acpFailureText(err)
-          : stderr;
-        if (timeout) clearTimeout(timeout);
-        if (!resolved) {
-          finish(1);
-        }
-      }
-    };
-
-    run();
-  });
-}
-
-/**
- * Run a single prompt via ACP and stream response chunks via onChunk.
- */
-export function runAcpStream(
-  command: string,
-  args: string[],
-  prompt: AcpPromptInput,
-  opts: AcpRunOptions,
-  onChunk: (text: string) => void,
-  onThoughtChunk?: (text: string) => void,
-  onContextWindowUsage?: (usage: ContextWindowUsage) => void,
-): Promise<AcpStreamResult> {
-  const promptBlocks = normalizeAcpPrompt(prompt);
-  const requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: opts.cwd,
-      env: buildAcpSpawnEnv(opts.env),
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsVerbatimArguments: opts.spawnOptions?.windowsVerbatimArguments,
-      detached: DETACH_CHILDREN,
-    });
-
-    trackChildProcess(child);
-
-    let stderr = "";
-    let resolved = false;
-
-    const onAbort = () => {
-      killProcessTree(child, "SIGTERM");
-    };
-    if (opts.signal) {
-      if (opts.signal.aborted) onAbort();
-      else opts.signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    const finish = (code: number) => {
-      if (resolved) return;
-      resolved = true;
-      opts.signal?.removeEventListener("abort", onAbort);
-      const exitErr = new Error(`ACP child exited with code ${code}`);
-      for (const [id, waiter] of Array.from(pending.entries())) {
-        pending.delete(id);
-        if (waiter.timerId) clearTimeout(waiter.timerId);
-        waiter.reject(exitErr);
-      }
-      try {
-        child.stdin?.end();
-      } catch {
-        /* ignore */
-      }
-      killProcessTree(child, "SIGKILL");
-      resolve({ code, stderr: stderr.trim() });
-    };
-
-    const timeout =
-      opts.timeoutMs > 0
-        ? setTimeout(() => finish(124), opts.timeoutMs)
-        : undefined;
-
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => (stderr += chunk));
-
-    const nextId = { current: 1 };
-    const pending = new Map<
-      number,
-      { resolve: (value: unknown) => void; reject: (err: Error) => void; timerId?: ReturnType<typeof setTimeout> }
-    >();
-
-    const rl = readline.createInterface({ input: child.stdout! });
-    rl.on("line", (line: string) => {
-      try {
-        if (opts.rawDebug) {
-          debugAcp("ACP raw: %s", line);
-        }
-        const msg = parseAcpStdoutLine(line);
-        if (!msg) return;
-
-        if (msg.id != null && (msg.result !== undefined || msg.error !== undefined)) {
-          const reqId = typeof msg.id === "number" ? msg.id : Number(msg.id);
-          const waiter = Number.isFinite(reqId) ? pending.get(reqId) : undefined;
-          if (waiter) {
-            pending.delete(reqId);
-            if (msg.error) {
-              waiter.reject(new Error(formatAcpRpcError(msg.error)));
-            } else {
-              waiter.resolve(msg.result);
-            }
-          }
-          return;
-        }
-
-        handleAcpNotification(msg, {
-          autoApprovePermissions: opts.autoApprovePermissions,
-          stdin: child.stdin,
-          onAgentTextChunk: onChunk,
-          onAgentThoughtChunk: onThoughtChunk,
-          onContextWindowUsage,
-        });
-      } catch {
-        /* ignore notification handler errors */
-      }
-    });
-
-    child.on("error", (err) => {
-      if (timeout) clearTimeout(timeout);
-      opts.signal?.removeEventListener("abort", onAbort);
-      if (!resolved) {
-        resolved = true;
-        reject(err);
-      }
-    });
-
-    child.on("close", (code) => {
-      if (timeout) clearTimeout(timeout);
-      finish(code ?? 1);
-    });
-
-    const run = async () => {
-      if (!child.stdin) {
-        finish(1);
-        return;
-      }
-      try {
-        debugAcp("ACP step: initialize");
-        await sendRequest(child.stdin, nextId, "initialize", {
-          protocolVersion: 1,
-          clientCapabilities: ACP_CLIENT_CAPABILITIES,
-          clientInfo: { name: "cursor-api-proxy", version: "0.1.0" },
-        }, pending, requestTimeoutMs);
-
-        if (!opts.skipAuthenticate) {
-          debugAcp("ACP step: authenticate");
-          await sendRequest(child.stdin, nextId, "authenticate", {
-            methodId: opts.authMethodId || "cursor_login",
-          }, pending, requestTimeoutMs);
-        } else {
-          debugAcp("ACP step: authenticate (skipped, pre-authenticated)");
-        }
-
-        debugAcp("ACP step: session/new");
-        const sessionResult = (await sendRequest(
-          child.stdin,
-          nextId,
-          "session/new",
-          { cwd: opts.cwd, mcpServers: opts.mcpServers ?? [] },
-          pending,
-          requestTimeoutMs,
-        )) as ({ sessionId?: string } & AcpSessionModelState) | undefined;
-        const sessionId = sessionResult?.sessionId;
-        if (!sessionId) {
-          finish(1);
-          return;
-        }
-
-        await configureAcpModel(
-          child.stdin,
-          nextId,
-          pending,
-          requestTimeoutMs,
-          sessionId,
-          opts,
-          sessionResult,
-        );
-        await setAcpSessionMode(
-          child.stdin,
-          nextId,
-          pending,
-          requestTimeoutMs,
-          sessionId,
-          opts.sessionModeId,
-        );
-
-        debugAcp("ACP step: session/prompt");
-        const promptResult = (await sendRequest(
-          child.stdin,
-          nextId,
-          "session/prompt",
-          {
-            sessionId,
-            prompt: promptBlocks,
-          },
-          pending,
-          requestTimeoutMs,
-        )) as Record<string, unknown> | undefined;
-        const promptUsage = parseAcpPromptResultUsage(promptResult, opts.model);
-        if (promptUsage) {
-          onContextWindowUsage?.(promptUsage);
-        }
-        finish(0);
-      } catch (err) {
-        stderr = acpFailureText(err)
-          ? stderr.trim()
-            ? `${stderr.trim()}\n${acpFailureText(err)}`
-            : acpFailureText(err)
-          : stderr;
-        if (timeout) clearTimeout(timeout);
-        if (!resolved) {
-          finish(1);
-        }
-      }
-    };
-
-    run();
-  });
-}

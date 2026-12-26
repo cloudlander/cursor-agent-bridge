@@ -19,13 +19,11 @@ export function extractBearerToken(req: http.IncomingMessage): string | undefine
   return match ? match[1] : undefined;
 }
 
-/** API key from Anthropic `x-api-key` or OpenAI-style `Authorization: Bearer`. */
+/** API key from OpenAI-style `Authorization: Bearer` or Anthropic `x-api-key`. */
 export function extractBridgeApiKey(
   req: http.IncomingMessage,
 ): string | undefined {
-  const xApiKey = headerFirst(req, "x-api-key");
-  if (xApiKey) return xApiKey;
-  return extractBearerToken(req);
+  return extractBearerToken(req) ?? headerFirst(req, "x-api-key");
 }
 
 export function json(

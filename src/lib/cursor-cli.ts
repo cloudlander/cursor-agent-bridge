@@ -5,6 +5,19 @@ import { createRunConfigDir } from "./run-config-dir.js";
 
 export type CursorCliModel = { id: string; name: string };
 
+/**
+ * `agent --list-models` failed: the CLI did not start, exited non-zero or
+ * printed no model catalog. The message is safe to show clients;
+ * `diagnostics` (the binary's path and the CLI's output) is for server logs
+ * only.
+ */
+export class CursorCliModelsError extends Error {
+  constructor(readonly diagnostics: string) {
+    super("The Cursor CLI could not list models. See server logs for details.");
+    this.name = "CursorCliModelsError";
+  }
+}
+
 /** Strip CSI / OSC ANSI sequences so colored CLI output still parses. */
 export function stripAnsi(text: string): string {
   return text
@@ -47,6 +60,7 @@ export async function listCursorCliModels(args: {
   };
   const runConfig = args.configDir ? createRunConfigDir(args.configDir) : undefined;
   if (runConfig) envOverrides.CURSOR_CONFIG_DIR = runConfig.dir;
+  const bin = JSON.stringify(args.agentBin);
   let list;
   try {
     list = await run(args.agentBin, ["--list-models"], {
@@ -55,15 +69,18 @@ export async function listCursorCliModels(args: {
       envOverrides,
       configDir: args.configDir,
     });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CursorCliModelsError(
+      `Cursor CLI check failed for ${bin}: --list-models could not run (${reason}). Set CURSOR_AGENT_BIN to the Cursor cursor-agent executable.`,
+    );
   } finally {
     runConfig?.dispose();
   }
 
   if (list.code !== 0) {
-    throw new Error(
-      `Cursor CLI check failed for ${JSON.stringify(
-        args.agentBin,
-      )}: --list-models exited ${list.code}: ${
+    throw new CursorCliModelsError(
+      `Cursor CLI check failed for ${bin}: --list-models exited ${list.code}: ${
         list.stderr.trim() || "no diagnostic output"
       }. Set CURSOR_AGENT_BIN to the Cursor cursor-agent executable.`,
     );
@@ -72,10 +89,8 @@ export async function listCursorCliModels(args: {
   const models = parseCursorCliModels(list.stdout);
   if (models.length === 0) {
     const sample = stripAnsi(`${list.stdout}\n${list.stderr}`).trim().slice(0, 240);
-    throw new Error(
-      `${JSON.stringify(
-        args.agentBin,
-      )} did not return a Cursor model catalog and may be another vendor's "agent" binary.${
+    throw new CursorCliModelsError(
+      `${bin} did not return a Cursor model catalog and may be another vendor's "agent" binary.${
         sample ? ` Output: ${sample}` : ""
       } Set CURSOR_AGENT_BIN to the Cursor cursor-agent executable.`,
     );

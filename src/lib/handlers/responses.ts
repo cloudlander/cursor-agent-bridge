@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as http from "node:http";
+import * as path from "node:path";
 
 import { buildAgentFixedArgs } from "../agent-cmd-args.js";
 import {
@@ -42,6 +43,7 @@ import {
   logAccountStats,
   logAgentError,
   logModelResolution,
+  logToolSession,
   logTrafficRequest,
   logTrafficResponse,
   type TrafficMessage,
@@ -66,9 +68,15 @@ import {
 } from "../win-cmdline-limit.js";
 import { abortOnClientDisconnect } from "../client-disconnect.js";
 import {
+  droppedToolsNote,
+  freeformInput,
+  isResponsesToolOutput,
   parseOpenAiFunctionTools,
   resolveToolChoice,
+  responsesCallIds,
   responsesToolOutputs,
+  responsesTurnToolOutputs,
+  type ClientToolOutput,
   type PendingClientToolCall,
 } from "../tool-types.js";
 import {
@@ -78,6 +86,27 @@ import {
   type ToolSessionRegistry,
 } from "../tool-session-registry.js";
 import { getCachedCursorModels, type ModelCacheRef } from "./models.js";
+import { prepareRequestMedia } from "../media-input.js";
+import {
+  hitPlanLimit,
+  PLAN_LIMIT_CODE,
+  PLAN_LIMIT_PENALTY_MS,
+  PlanLimitError,
+  PlanLimitHoldback,
+} from "../plan-limit.js";
+import {
+  AGENT_START_FAILURE,
+  agentExitFailure,
+  PLAN_LIMIT_FAILURE,
+  openAiErrorBody,
+  toolTurnFailure,
+  type AgentFailure,
+} from "./agent-failure.js";
+import { AcpChildExitError } from "../acp-connection.js";
+import { removeChatOnlyTempDir, WorkspaceError } from "../workspace.js";
+import { logTurnError } from "./agent-turn.js";
+import { logTurnFailure } from "../request-log.js";
+import { sendsPromptOnStdin } from "../prompt-delivery.js";
 
 function isRateLimited(stderr: string): boolean {
   return /\b429\b|rate.?limit|too many requests/i.test(stderr);
@@ -92,14 +121,74 @@ export type ResponsesCtx = {
 
 type ResponseStatus = "in_progress" | "completed" | "failed";
 
-function functionCallItem(call: PendingClientToolCall) {
+/**
+ * An `output_text` content part. The agent reports no citations or token
+ * log probabilities, so both lists are empty rather than missing, which
+ * clients that parse OpenAI's types expect (#103).
+ */
+function outputTextPart(text: string) {
+  return { type: "output_text", text, annotations: [], logprobs: [] };
+}
+
+/**
+ * Writes one response's streaming events. Each carries `sequence_number`,
+ * counting from 0 within the response, as the Responses API numbers them
+ * (#94). Every event of a stream, its `response.failed` included, goes
+ * through the response's one writer, so the numbers have no gaps or repeats.
+ */
+class ResponseEventWriter {
+  readonly #res: http.ServerResponse;
+  #next = 0;
+
+  constructor(res: http.ServerResponse) {
+    this.#res = res;
+  }
+
+  write(type: string, fields: Record<string, unknown>): void {
+    const event = { type, sequence_number: this.#next++, ...fields };
+    this.#res.write(`event: ${type}\ndata: ${JSON.stringify(event)}\n\n`);
+  }
+}
+
+/**
+ * How the Responses API reports a call: a function's JSON `arguments`, or
+ * the raw `input` text of a freeform `custom` tool, each under its own item
+ * type and streaming events.
+ */
+function callWire(call: PendingClientToolCall) {
+  return call.freeform
+    ? {
+        type: "custom_tool_call",
+        field: "input",
+        events: "response.custom_tool_call_input",
+        text: freeformInput(call.arguments),
+      }
+    : {
+        type: "function_call",
+        field: "arguments",
+        events: "response.function_call_arguments",
+        text: call.arguments,
+      };
+}
+
+/**
+ * A `namespace` member is reported as its bare name plus `namespace`, the
+ * shape the Responses API uses and clients such as Codex route on, even when
+ * the agent saw it under a `<namespace>__` prefix.
+ */
+function toolCallItem(
+  call: PendingClientToolCall,
+  status: "in_progress" | "completed" = "completed",
+) {
+  const wire = callWire(call);
   return {
     id: call.itemId,
-    type: "function_call",
-    status: "completed",
+    type: wire.type,
+    status,
     call_id: call.callId,
-    name: call.name,
-    arguments: call.arguments,
+    name: call.namespaced?.name ?? call.name,
+    ...(call.namespaced ? { namespace: call.namespaced.namespace } : {}),
+    [wire.field]: status === "completed" ? wire.text : "",
   };
 }
 
@@ -120,17 +209,11 @@ function structuredResponseObject(opts: {
       type: "message",
       status: "completed",
       role: "assistant",
-      content: [
-        {
-          type: "output_text",
-          text: opts.result.text,
-          annotations: [],
-        },
-      ],
+      content: [outputTextPart(opts.result.text)],
     });
   }
   if (opts.result.status === "tool_calls") {
-    output.push(...opts.result.toolCalls.map(functionCallItem));
+    output.push(...opts.result.toolCalls.map((call) => toolCallItem(call)));
   }
   const inputTokens = Math.max(1, Math.round(opts.promptLength / 4));
   const outputTokens = Math.max(1, Math.round(opts.result.text.length / 4));
@@ -173,6 +256,7 @@ function structuredResponseObject(opts: {
 
 async function writeStructuredResponseTurn(opts: {
   res: http.ServerResponse;
+  events: ResponseEventWriter;
   body: OpenAiResponsesRequest;
   stream: boolean;
   id: string;
@@ -223,14 +307,14 @@ async function writeStructuredResponseTurn(opts: {
       model: opts.model,
       output: [],
     };
-    writeResponseEvent(opts.res, "response.created", { response: initial });
+    opts.events.write("response.created", { response: initial });
     let textStarted = false;
     let emittedText = "";
     const emitText = (text: string) => {
       if (!text) return;
       if (!textStarted) {
         textStarted = true;
-        writeResponseEvent(opts.res, "response.output_item.added", {
+        opts.events.write("response.output_item.added", {
           response_id: opts.id,
           output_index: 0,
           item: {
@@ -241,21 +325,22 @@ async function writeStructuredResponseTurn(opts: {
             content: [],
           },
         });
-        writeResponseEvent(opts.res, "response.content_part.added", {
+        opts.events.write("response.content_part.added", {
           response_id: opts.id,
           item_id: messageId,
           output_index: 0,
           content_index: 0,
-          part: { type: "output_text", text: "", annotations: [] },
+          part: outputTextPart(""),
         });
       }
       emittedText += text;
-      writeResponseEvent(opts.res, "response.output_text.delta", {
+      opts.events.write("response.output_text.delta", {
         response_id: opts.id,
         item_id: messageId,
         output_index: 0,
         content_index: 0,
         delta: text,
+        logprobs: [],
       });
     };
     const pushStreamText = createGuardedAssistantTextEmitter(emitText);
@@ -268,21 +353,22 @@ async function writeStructuredResponseTurn(opts: {
     }
     let outputIndex = textStarted ? 1 : 0;
     if (textStarted) {
-      writeResponseEvent(opts.res, "response.output_text.done", {
+      opts.events.write("response.output_text.done", {
         response_id: opts.id,
         item_id: messageId,
         output_index: 0,
         content_index: 0,
         text: normalizedText,
+        logprobs: [],
       });
-      writeResponseEvent(opts.res, "response.content_part.done", {
+      opts.events.write("response.content_part.done", {
         response_id: opts.id,
         item_id: messageId,
         output_index: 0,
         content_index: 0,
-        part: { type: "output_text", text: normalizedText, annotations: [] },
+        part: outputTextPart(normalizedText),
       });
-      writeResponseEvent(opts.res, "response.output_item.done", {
+      opts.events.write("response.output_item.done", {
         response_id: opts.id,
         output_index: 0,
         item: {
@@ -290,50 +376,34 @@ async function writeStructuredResponseTurn(opts: {
           type: "message",
           status: "completed",
           role: "assistant",
-          content: [
-            { type: "output_text", text: normalizedText, annotations: [] },
-          ],
+          content: [outputTextPart(normalizedText)],
         },
       });
     }
     if (result.status === "tool_calls") {
       for (const call of result.toolCalls) {
-        writeResponseEvent(opts.res, "response.output_item.added", {
+        const wire = callWire(call);
+        opts.events.write("response.output_item.added", {
           response_id: opts.id,
           output_index: outputIndex,
-          item: {
-            id: call.itemId,
-            type: "function_call",
-            status: "in_progress",
-            call_id: call.callId,
-            name: call.name,
-            arguments: "",
-          },
+          item: toolCallItem(call, "in_progress"),
         });
-        writeResponseEvent(
-          opts.res,
-          "response.function_call_arguments.delta",
-          {
-            response_id: opts.id,
-            item_id: call.itemId,
-            output_index: outputIndex,
-            delta: call.arguments,
-          },
-        );
-        writeResponseEvent(
-          opts.res,
-          "response.function_call_arguments.done",
-          {
-            response_id: opts.id,
-            item_id: call.itemId,
-            output_index: outputIndex,
-            arguments: call.arguments,
-          },
-        );
-        writeResponseEvent(opts.res, "response.output_item.done", {
+        opts.events.write(`${wire.events}.delta`, {
+          response_id: opts.id,
+          item_id: call.itemId,
+          output_index: outputIndex,
+          delta: wire.text,
+        });
+        opts.events.write(`${wire.events}.done`, {
+          response_id: opts.id,
+          item_id: call.itemId,
+          output_index: outputIndex,
+          [wire.field]: wire.text,
+        });
+        opts.events.write("response.output_item.done", {
           response_id: opts.id,
           output_index: outputIndex,
-          item: functionCallItem(call),
+          item: toolCallItem(call),
         });
         outputIndex += 1;
       }
@@ -357,7 +427,7 @@ async function writeStructuredResponseTurn(opts: {
         completed.usage.output_tokens,
       );
     }
-    writeResponseEvent(opts.res, "response.completed", {
+    opts.events.write("response.completed", {
       response: completed,
     });
     opts.res.write("data: [DONE]\n\n");
@@ -371,33 +441,29 @@ async function writeStructuredResponseTurn(opts: {
 function createResponseObject(opts: {
   body: OpenAiResponsesRequest;
   id: string;
-  itemId: string;
+  itemId?: string;
   createdAt: number;
   model: string | undefined;
   status: ResponseStatus;
+  output?: ReturnType<typeof createOutputItem>[];
   text: string;
   promptTokens: number;
   completionTokens: number;
   error?: { message: string; code: string } | null;
 }) {
   const output =
-    opts.status === "completed"
+    opts.output ??
+    (opts.status === "completed"
       ? [
           {
             id: opts.itemId,
-            type: "message",
-            status: "completed",
+            type: "message" as const,
+            status: "completed" as const,
             role: "assistant",
-            content: [
-              {
-                type: "output_text",
-                text: opts.text,
-                annotations: [],
-              },
-            ],
+            content: [outputTextPart(opts.text)],
           },
         ]
-      : [];
+      : []);
   const totalTokens = opts.promptTokens + opts.completionTokens;
 
   return {
@@ -442,13 +508,7 @@ function createOutputItem(itemId: string, status: ResponseStatus, text: string) 
     type: "message",
     status,
     role: "assistant",
-    content: [
-      {
-        type: "output_text",
-        text,
-        annotations: [],
-      },
-    ],
+    content: [outputTextPart(text)],
   };
 }
 
@@ -478,6 +538,151 @@ function responseContentText(message: any): string {
   return "";
 }
 
+/** The response a request answers: what its events and failure report on. */
+type ResponseFrame = {
+  body: OpenAiResponsesRequest;
+  id: string;
+  createdAt: number;
+  model: string | undefined;
+  promptLength: number;
+  events: ResponseEventWriter;
+};
+
+/** Ends a stream the way the Responses API reports a failed response. */
+function writeResponseFailed(frame: ResponseFrame, failure: AgentFailure): void {
+  frame.events.write("response.failed", {
+    response: createResponseObject({
+      body: frame.body,
+      id: frame.id,
+      createdAt: frame.createdAt,
+      model: frame.model,
+      status: "failed",
+      output: [],
+      text: "",
+      promptTokens: Math.max(1, Math.round(frame.promptLength / 4)),
+      completionTokens: 0,
+      error: { code: failure.code, message: failure.message },
+    }),
+  });
+}
+
+/** Answers with an error response, or ends a started stream with it. */
+function writeResponsesFailure(
+  res: http.ServerResponse,
+  frame: ResponseFrame,
+  failure: AgentFailure,
+): void {
+  if (!res.headersSent) {
+    json(res, failure.status, openAiErrorBody(failure));
+  } else if (!res.writableEnded) {
+    writeResponseFailed(frame, failure);
+    res.end();
+  }
+}
+
+function logToolTurn(
+  verbose: boolean,
+  record: ToolSessionRecord,
+  turn: ToolTurnResult,
+): void {
+  logToolSession(
+    verbose,
+    turn.status === "tool_calls"
+      ? `${record.id} parked ${turn.toolCalls.map((call) => `${call.name} ${call.callId}`).join(", ")}`
+      : `${record.id} completed`,
+  );
+}
+
+/** A parked session and the outputs that answer its calls. */
+type ParkedResume = {
+  record: ToolSessionRecord;
+  outputs: ClientToolOutput[];
+};
+
+/**
+ * What a request from a client that resends its whole history does:
+ * resume a parked call, continue a turn whose calls are no longer parked
+ * from the transcript, or start a new turn.
+ */
+type TranscriptTurn =
+  | ({ kind: "resume" } & ParkedResume)
+  | { kind: "rebuild" }
+  | { kind: "new" };
+
+/**
+ * Tells a session rebuilt mid-turn that the calls in its transcript already
+ * ran. Without it, a rebuilt session was seen repeating the last call,
+ * which would run a client's side-effecting command twice.
+ */
+const REBUILT_TURN_NOTE =
+  "This conversation is being continued in a new session. The tool calls " +
+  "in the transcript already ran and each result follows its call. Do not " +
+  "call a tool again for a result that is already there; continue from the " +
+  "latest result.";
+
+/**
+ * Classifies a request from a client that resends its whole history (Codex
+ * sends store=false and no previous_response_id). Its input also carries
+ * the outputs of finished turns, so only the outputs after the latest user
+ * message can answer a parked call.
+ *
+ * When none of them is parked (expired, restarted, another process), the
+ * transcript already holds the tool results and the caller rebuilds the
+ * turn in a new session; a 409 would leave a stateless client nothing to
+ * retry with. Bare outputs with no user message leave nothing to rebuild,
+ * so they still get 409. A new or rebuilt turn also closes parked sessions
+ * the transcript has moved past instead of letting them idle until the TTL.
+ */
+async function classifyTranscriptTurn(
+  registry: ToolSessionRegistry,
+  ownerKey: string,
+  input: unknown,
+  verbose: boolean,
+): Promise<TranscriptTurn> {
+  const turnOutputs = responsesTurnToolOutputs(input);
+  const match = registry.findPendingCalls(
+    "responses",
+    ownerKey,
+    turnOutputs.map((output) => output.callId),
+  );
+  if (match) {
+    const callIds = new Set(match.callIds);
+    return {
+      kind: "resume",
+      record: match.record,
+      outputs: turnOutputs.filter((output) => callIds.has(output.callId)),
+    };
+  }
+  if (turnOutputs.length > 0) {
+    const hasUserTurn = responsesInputToMessages({ input }).some(
+      (message) => message.role === "user",
+    );
+    if (!hasUserTurn) {
+      throw new ToolSessionError(
+        "Response tool session is missing or expired; resend the conversation",
+        409,
+        "tool_session_expired",
+      );
+    }
+    logToolSession(
+      verbose,
+      `no parked call for ${turnOutputs.map((output) => output.callId).join(", ")}; starting a new session from the transcript`,
+    );
+  }
+  const closed = await registry.closeSuperseded(
+    "responses",
+    ownerKey,
+    responsesCallIds(input),
+  );
+  if (closed > 0) {
+    logToolSession(
+      verbose,
+      `closed ${closed} parked session(s) the transcript moved past`,
+    );
+  }
+  return { kind: turnOutputs.length > 0 ? "rebuild" : "new" };
+}
+
 export async function handleResponses(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -495,9 +700,12 @@ export async function handleResponses(
   let maxParallelToolCalls: number | undefined;
   let submittedToolOutputs;
   try {
-    const parsedTools = parseOpenAiFunctionTools(body.tools);
-    const choice = resolveToolChoice(parsedTools, body.tool_choice, {
+    const parsed = parseOpenAiFunctionTools(body.tools);
+    const ignored = droppedToolsNote(parsed.dropped);
+    if (ignored) logToolSession(config.verbose, ignored);
+    const choice = resolveToolChoice(parsed.tools, body.tool_choice, {
       parallelToolCalls: body.parallel_tool_calls,
+      dropped: parsed.dropped,
     });
     selectedTools = choice.tools;
     toolInstruction = choice.instruction;
@@ -514,20 +722,22 @@ export async function handleResponses(
     });
     return;
   }
-  if (config.useAcp && submittedToolOutputs.length > 0) {
+  // A stateful client names the response whose parked calls it answers.
+  // Every other client resends its transcript, and classifyTranscriptTurn
+  // matches the call ids its current turn answers instead.
+  const statefulResume =
+    config.useAcp &&
+    submittedToolOutputs.length > 0 &&
+    typeof body.previous_response_id === "string";
+  if (statefulResume) {
     if (
       Array.isArray(body.input) &&
-      body.input.some(
-        (item) =>
-          !item ||
-          typeof item !== "object" ||
-          (item as { type?: unknown }).type !== "function_call_output",
-      )
+      body.input.some((item) => !isResponsesToolOutput(item))
     ) {
       json(res, 400, {
         error: {
           message:
-            "A function_call_output resume cannot include other input item types",
+            "A tool output resume cannot include input items other than function_call_output or custom_tool_call_output",
           code: "invalid_tool_resume",
           type: "invalid_request_error",
         },
@@ -547,6 +757,30 @@ export async function handleResponses(
     }
   }
   const ownerKey = toolSessionOwnerKey(req, remoteAddress);
+  let transcriptTurn: TranscriptTurn | undefined;
+  if (config.useAcp && !statefulResume) {
+    try {
+      transcriptTurn = await classifyTranscriptTurn(
+        ctx.toolSessions,
+        ownerKey,
+        body.input,
+        config.verbose,
+      );
+    } catch (error) {
+      if (!(error instanceof ToolSessionError)) throw error;
+      json(res, error.status, {
+        error: {
+          message: error.message,
+          code: error.code,
+          type: "invalid_request_error",
+        },
+      });
+      return;
+    }
+  }
+  const transcriptResume =
+    transcriptTurn?.kind === "resume" ? transcriptTurn : undefined;
+  const resuming = statefulResume || transcriptResume !== undefined;
   const route = routeV1Model(typeof body.model === "string" ? body.model : undefined);
   if (!route.ok) {
     json(res, route.status, {
@@ -611,23 +845,31 @@ export async function handleResponses(
   )?.name;
   const id = `resp_${randomUUID().replace(/-/g, "")}`;
   const createdAt = Math.floor(Date.now() / 1000);
+  const events = new ResponseEventWriter(res);
 
-  const cleanMessages = sanitizeMessages(responsesInputToMessages(body));
+  const media = await prepareRequestMedia(
+    Array.isArray(body.input) ? body.input : [],
+    { useAcp: config.useAcp, resumesToolSession: resuming },
+  );
+  if (!media.ok) {
+    json(
+      res,
+      422,
+      openAiErrorBody({ status: 422, code: "unsupported_media", message: media.error }),
+    );
+    return;
+  }
+  const mediaBlocks = media.blocks;
+  // Forwarded media is replaced by its "[Image n of N attached below]" label.
+  const cleanMessages = sanitizeMessages(
+    responsesInputToMessages(
+      Array.isArray(body.input) ? { ...body, input: media.items } : body,
+    ),
+  );
   const structuredToolStart =
     config.useAcp &&
     selectedTools.length > 0 &&
-    submittedToolOutputs.length === 0;
-  if (structuredToolStart && body.store === false) {
-    json(res, 400, {
-      error: {
-        message:
-          "store=false is incompatible with stateful ACP tool passthrough",
-        code: "invalid_store",
-        type: "invalid_request_error",
-      },
-    });
-    return;
-  }
+    !resuming;
   const toolsText = structuredToolStart
     ? undefined
     : body.tool_choice === "none"
@@ -636,6 +878,9 @@ export async function handleResponses(
   const messagesWithTools = [
     ...(toolInstruction && structuredToolStart
       ? [{ role: "system", content: toolInstruction }]
+      : []),
+    ...(transcriptTurn?.kind === "rebuild"
+      ? [{ role: "system", content: REBUILT_TURN_NOTE }]
       : []),
     ...(toolsText ? [{ role: "system", content: toolsText }] : []),
     ...cleanMessages,
@@ -654,19 +899,24 @@ export async function handleResponses(
     !!body.stream,
   );
 
-  if (config.useAcp && submittedToolOutputs.length > 0) {
+  if (resuming) {
     const previousResponseId = body.previous_response_id;
-    const record =
-      typeof previousResponseId === "string"
-        ? ctx.toolSessions.findByResponseId(ownerKey, previousResponseId)
-        : undefined;
-    if (
-      !record ||
-      record.api !== "responses" ||
-      !submittedToolOutputs.every((output) =>
-        record.session.hasCall(output.callId),
-      )
-    ) {
+    let resumed: ParkedResume | undefined = transcriptResume;
+    if (!resumed && typeof previousResponseId === "string") {
+      const found = ctx.toolSessions.findByResponseId(
+        ownerKey,
+        previousResponseId,
+      );
+      if (
+        found?.api === "responses" &&
+        submittedToolOutputs.every((output) =>
+          found.session.hasCall(output.callId),
+        )
+      ) {
+        resumed = { record: found, outputs: submittedToolOutputs };
+      }
+    }
+    if (!resumed) {
       json(res, 409, {
         error: {
           message:
@@ -677,6 +927,11 @@ export async function handleResponses(
       });
       return;
     }
+    const { record, outputs } = resumed;
+    logToolSession(
+      config.verbose,
+      `${record.id} resumed with ${outputs.map((output) => output.callId).join(", ")} (matched by ${transcriptResume ? "call_id" : "previous_response_id"})`,
+    );
     const configDir = record.configDir;
     logAccountAssigned(configDir);
     reportRequestStart(configDir);
@@ -688,27 +943,32 @@ export async function handleResponses(
       () => void record.session.close(),
       { once: true },
     );
+    const resumeFrame: ResponseFrame = {
+      body,
+      id,
+      createdAt,
+      model: displayModel,
+      promptLength: prompt.length,
+      events,
+    };
     try {
       const result = await writeStructuredResponseTurn({
+        ...resumeFrame,
         res,
-        body,
         stream: !!body.stream,
-        id,
-        createdAt,
-        model: displayModel,
         previousResponseId,
-        promptLength: prompt.length,
         usageLogPath: config.sessionsLogPath,
         usagePathname: pathname,
         run: async (listener) => {
           const turn = await ctx.toolSessions.resume(
             record,
-            submittedToolOutputs,
+            outputs,
             listener,
           );
           if (turn.status === "tool_calls") {
             ctx.toolSessions.aliasResponse(record, id);
           }
+          logToolTurn(config.verbose, record, turn);
           return turn;
         },
       });
@@ -722,28 +982,32 @@ export async function handleResponses(
       );
     } catch (error) {
       reportRequestError(configDir, Date.now() - startedAt);
+      const failure = toolTurnFailure(error);
+      if (failure.code === PLAN_LIMIT_CODE) {
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+      }
+      if (error instanceof ToolSessionError) {
+        // The client's own request: no logging.
+      } else if (error instanceof AcpChildExitError || error instanceof PlanLimitError) {
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          failure,
+          error instanceof AcpChildExitError ? error.diagnostics : undefined,
+        );
+      } else {
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          failure,
+          error,
+        );
+      }
       if (!res.headersSent) {
-        json(res, error instanceof ToolSessionError ? error.status : 500, {
-          error: {
-            message: error instanceof Error ? error.message : String(error),
-            code:
-              error instanceof ToolSessionError
-                ? error.code
-                : "tool_session_error",
-          },
-        });
+        json(res, failure.status, openAiErrorBody(failure));
       } else if (!res.writableEnded) {
-        writeResponseEvent(res, "response.failed", {
-          response: {
-            id,
-            object: "response",
-            status: "failed",
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-              code: "tool_session_error",
-            },
-          },
-        });
+        writeResponseFailed(resumeFrame, failure);
         res.end();
       }
     } finally {
@@ -796,8 +1060,16 @@ export async function handleResponses(
     workspaceDir = ws.workspaceDir;
     tempDir = ws.tempDir;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "Invalid workspace";
-    json(res, 400, { error: { message: msg, code: "invalid_workspace" } });
+    // Anything else is the proxy's fault: the request listener answers it
+    // as a safe 500 and logs the detail.
+    if (!(e instanceof WorkspaceError)) throw e;
+    json(res, 400, {
+      error: {
+        message: e instanceof Error ? e.message : "Invalid workspace",
+        code: "invalid_workspace",
+        type: "invalid_request_error",
+      },
+    });
     return;
   }
 
@@ -826,6 +1098,7 @@ export async function handleResponses(
     cwd: workspaceDir,
   });
   if (!fit.ok) {
+    removeChatOnlyTempDir(tempDir);
     json(res, 500, {
       error: {
         message: fit.error,
@@ -841,12 +1114,11 @@ export async function handleResponses(
   // When the prompt is delivered via stdin (or ACP), keep it OUT of argv,
   // otherwise a long prompt still blows past the kernel ARG_MAX (spawn E2BIG
   // on Linux). fit.args appends the full prompt for the argv path only.
-  const cmdArgs =
-    config.promptViaStdin || config.useAcp ? fixedArgs : fit.args;
+  const usePromptDelivery = sendsPromptOnStdin(config, agentPrompt);
+  const cmdArgs = usePromptDelivery ? fixedArgs : fit.args;
 
   const itemId = `msg_${randomUUID().replace(/-/g, "")}`;
-  const promptForAgent =
-    config.promptViaStdin || config.useAcp ? agentPrompt : undefined;
+  const promptForAgent = usePromptDelivery ? agentPrompt : undefined;
   const truncatedHeaders = fit.truncated
     ? { "X-Cursor-Proxy-Prompt-Truncated": "true" }
     : undefined;
@@ -872,6 +1144,7 @@ export async function handleResponses(
         effectiveChatOnly,
         cmdArgs,
         prompt: agentPrompt,
+        mediaBlocks,
         tools: selectedTools,
         tempDir,
         configDir,
@@ -894,6 +1167,7 @@ export async function handleResponses(
       );
       const result = await writeStructuredResponseTurn({
         res,
+        events,
         body,
         stream: !!body.stream,
         id,
@@ -932,26 +1206,35 @@ export async function handleResponses(
         await record.session.close().catch(() => undefined);
       }
       reportRequestError(configDir, Date.now() - startedAt);
+      const failure = toolTurnFailure(error);
+      if (failure.code === PLAN_LIMIT_CODE) {
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+      }
+      if (error instanceof ToolSessionError) {
+        // The client's own request: no logging.
+      } else if (error instanceof AcpChildExitError || error instanceof PlanLimitError) {
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          failure,
+          error instanceof AcpChildExitError ? error.diagnostics : undefined,
+        );
+      } else {
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          failure,
+          error,
+        );
+      }
       if (!res.headersSent) {
-        json(res, 500, {
-          error: {
-            message: error instanceof Error ? error.message : String(error),
-            code: "tool_session_error",
-            type: "api_error",
-          },
-        });
+        json(res, failure.status, openAiErrorBody(failure));
       } else if (!res.writableEnded) {
-        writeResponseEvent(res, "response.failed", {
-          response: {
-            id,
-            object: "response",
-            status: "failed",
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-              code: "tool_session_error",
-            },
-          },
-        });
+        writeResponseFailed(
+          { body, id, createdAt, model: displayModel, promptLength: agentPrompt.length, events },
+          failure,
+        );
         res.end();
       }
     } finally {
@@ -986,35 +1269,68 @@ export async function handleResponses(
       promptTokens: Math.max(1, Math.round(agentPrompt.length / 4)),
       completionTokens: 0,
     });
-    writeResponseEvent(res, "response.created", { response: initialResponse });
-    writeResponseEvent(res, "response.output_item.added", {
-      response_id: id,
-      output_index: 0,
-      item: createOutputItem(itemId, "in_progress", ""),
-    });
-    writeResponseEvent(res, "response.content_part.added", {
-      response_id: id,
-      item_id: itemId,
-      output_index: 0,
-      content_index: 0,
-      part: { type: "output_text", text: "", annotations: [] },
-    });
+    events.write("response.created", { response: initialResponse });
 
+    const holdback = new PlanLimitHoldback();
+    const account = configDir ? path.basename(configDir) : "default";
+    const frame: ResponseFrame = {
+      body,
+      id,
+      createdAt,
+      model: displayModel,
+      promptLength: agentPrompt.length,
+      events,
+    };
+    let textStarted = false;
+    let accumulated = "";
     let wireDeltaChars = 0;
-    const writeChunk = (chunk: string, accumulated: string) => {
-      if (chunk) wireDeltaChars += chunk.length;
-      writeResponseEvent(res, "response.output_text.delta", {
+    let streamFinished = false;
+
+    const emitText = (text: string) => {
+      if (!text) return;
+      if (!textStarted) {
+        textStarted = true;
+        events.write("response.output_item.added", {
+          response_id: id,
+          output_index: 0,
+          item: {
+            id: itemId,
+            type: "message",
+            status: "in_progress",
+            role: "assistant",
+            content: [],
+          },
+        });
+        events.write("response.content_part.added", {
+          response_id: id,
+          item_id: itemId,
+          output_index: 0,
+          content_index: 0,
+          part: outputTextPart(""),
+        });
+      }
+      wireDeltaChars += text.length;
+      events.write("response.output_text.delta", {
         response_id: id,
         item_id: itemId,
         output_index: 0,
         content_index: 0,
-        delta: chunk,
+        delta: text,
+        logprobs: [],
       });
-      return accumulated + chunk;
     };
 
-    const finishStream = (accumulated: string) => {
-      const rawAccumulatedChars = accumulated.length;
+    const failStream = (failure: AgentFailure) => {
+      if (streamFinished) return;
+      streamFinished = true;
+      writeResponseFailed(frame, failure);
+    };
+
+    const completeStream = () => {
+      if (streamFinished) return;
+      streamFinished = true;
+      const held = holdback.release();
+      if (held) emitText(held);
       const normalizedText = normalizeAssistantReplyText(accumulated);
       logTrafficResponse(
         config.verbose,
@@ -1022,7 +1338,7 @@ export async function handleResponses(
         model ?? cursorModel,
         normalizedText,
         true,
-        { wireDeltaChars, rawAccumulatedChars },
+        { wireDeltaChars, rawAccumulatedChars: accumulated.length },
       );
       const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));
       const completionTokens = Math.max(1, Math.round(normalizedText.length / 4));
@@ -1033,27 +1349,27 @@ export async function handleResponses(
         promptTokens,
         completionTokens,
       );
-      const completedItem = createOutputItem(itemId, "completed", normalizedText);
-      writeResponseEvent(res, "response.output_text.done", {
+      events.write("response.output_text.done", {
         response_id: id,
         item_id: itemId,
         output_index: 0,
         content_index: 0,
         text: normalizedText,
+        logprobs: [],
       });
-      writeResponseEvent(res, "response.content_part.done", {
+      events.write("response.content_part.done", {
         response_id: id,
         item_id: itemId,
         output_index: 0,
         content_index: 0,
-        part: completedItem.content[0],
+        part: outputTextPart(normalizedText),
       });
-      writeResponseEvent(res, "response.output_item.done", {
+      events.write("response.output_item.done", {
         response_id: id,
         output_index: 0,
-        item: completedItem,
+        item: createOutputItem(itemId, "completed", normalizedText),
       });
-      writeResponseEvent(res, "response.completed", {
+      events.write("response.completed", {
         response: createResponseObject({
           body,
           id,
@@ -1069,11 +1385,86 @@ export async function handleResponses(
       res.write("data: [DONE]\n\n");
     };
 
+    const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
+      accumulated += text;
+      const shown = holdback.push(text);
+      if (shown) emitText(shown);
+    });
+
+    const settleStream = (code: number, stderrOut: string) => {
+      stopKeepalive();
+      const latencyMs = Date.now() - streamStart;
+      reportRequestEnd(configDir);
+
+      if (stderrOut && isRateLimited(stderrOut)) {
+        reportRateLimit(configDir, 60000);
+      }
+
+      if (abortController.signal.aborted) {
+        /* client disconnected — do not count as success or failure */
+        logAccountStats(config.verbose, getAccountStats());
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const text = normalizeAssistantReplyText(accumulated);
+      if (
+        hitPlanLimit({ text, failed: code !== 0, diagnostics: [stderrOut] })
+      ) {
+        reportRequestError(configDir, latencyMs);
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          PLAN_LIMIT_FAILURE,
+          `account ${account}, exit ${code}`,
+        );
+        failStream(PLAN_LIMIT_FAILURE);
+        logAccountStats(config.verbose, getAccountStats());
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (code !== 0) {
+        reportRequestError(configDir, latencyMs);
+        const publicMsg = logAgentError(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          code,
+          stderrOut,
+          providerForConfigDir(configDir).label,
+        );
+        failStream(agentExitFailure(publicMsg));
+        logAccountStats(config.verbose, getAccountStats());
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      reportRequestSuccess(configDir, latencyMs);
+      logAccountStats(config.verbose, getAccountStats());
+      completeStream();
+      if (!res.writableEnded) res.end();
+    };
+
+    const catchStream = (err: unknown) => {
+      stopKeepalive();
+      reportRequestEnd(configDir);
+      if (!abortController.signal.aborted) {
+        reportRequestError(configDir, Date.now() - streamStart);
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          AGENT_START_FAILURE,
+          err,
+        );
+        failStream(AGENT_START_FAILURE);
+      }
+      logAccountStats(config.verbose, getAccountStats());
+      if (!res.writableEnded) res.end();
+    };
+
     if (config.useAcp && typeof promptForAgent === "string") {
-      let accumulated = "";
-      const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
-        accumulated = writeChunk(text, accumulated);
-      });
       runAgentStream(
         config,
         workspaceDir,
@@ -1085,76 +1476,22 @@ export async function handleResponses(
         configDir,
         abortController.signal,
         modelCatalogName,
+        mediaBlocks,
       )
-        .then(({ code, stderr: stderrOut }) => {
-          stopKeepalive();
-          const latencyMs = Date.now() - streamStart;
-          reportRequestEnd(configDir);
-
-          if (stderrOut && isRateLimited(stderrOut)) {
-            reportRateLimit(configDir, 60000);
-          }
-
-          if (abortController.signal.aborted) {
-            /* client disconnected — do not count as success or failure */
-          } else if (code !== 0) {
-            reportRequestError(configDir, latencyMs);
-            const publicMsg = logAgentError(
-              config.sessionsLogPath,
-              method,
-              pathname,
-              remoteAddress,
-              code,
-              stderrOut,
-              providerForConfigDir(configDir).label,
-            );
-            writeResponseEvent(res, "error", {
-              error: { message: publicMsg, code: "cursor_cli_error" },
-            });
-            res.write("data: [DONE]\n\n");
-            logAccountStats(config.verbose, getAccountStats());
-            res.end();
-            return;
-          } else {
-            reportRequestSuccess(configDir, latencyMs);
-          }
-          logAccountStats(config.verbose, getAccountStats());
-          finishStream(accumulated);
-          res.end();
-        })
-        .catch((err) => {
-          stopKeepalive();
-          reportRequestEnd(configDir);
-          if (!abortController.signal.aborted) {
-            reportRequestError(configDir, Date.now() - streamStart);
-            writeResponseEvent(res, "error", {
-              error: {
-                message:
-                  "The Cursor agent stream failed. See server logs for details.",
-                code: "cursor_cli_error",
-              },
-            });
-            res.write("data: [DONE]\n\n");
-          }
-          console.error(
-            `[${new Date().toISOString()}] Agent stream error:`,
-            err,
-          );
-          res.end();
-        });
+        .then(({ code, stderr: stderrOut }) => settleStream(code, stderrOut))
+        .catch(catchStream);
       return;
     }
 
-    let accumulated = "";
-    const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
-      accumulated = writeChunk(text, accumulated);
+    const parseLine = createStreamParser(pushAssistantText, () => {
+      // The CLI's result line: the answer is done. A held reply that is still
+      // a plan-limit reply ends the stream with the error instead.
+      if (holdback.heldReply) {
+        failStream(PLAN_LIMIT_FAILURE);
+        return;
+      }
+      completeStream();
     });
-    const parseLine = createStreamParser(
-      pushAssistantText,
-      () => {
-        finishStream(accumulated);
-      },
-    );
 
     runAgentStream(
       config,
@@ -1167,47 +1504,10 @@ export async function handleResponses(
       configDir,
       abortController.signal,
       modelCatalogName,
+      mediaBlocks,
     )
-      .then(({ code, stderr: stderrOut }) => {
-        stopKeepalive();
-        const latencyMs = Date.now() - streamStart;
-        reportRequestEnd(configDir);
-
-        if (stderrOut && isRateLimited(stderrOut)) {
-          reportRateLimit(configDir, 60000);
-        }
-
-        if (abortController.signal.aborted) {
-          /* client disconnected — do not count as success or failure */
-        } else if (code !== 0) {
-          reportRequestError(configDir, latencyMs);
-          logAgentError(
-            config.sessionsLogPath,
-            method,
-            pathname,
-            remoteAddress,
-            code,
-            stderrOut,
-            providerForConfigDir(configDir).label,
-          );
-        } else {
-          reportRequestSuccess(configDir, latencyMs);
-        }
-        logAccountStats(config.verbose, getAccountStats());
-        res.end();
-      })
-      .catch((err) => {
-        stopKeepalive();
-        reportRequestEnd(configDir);
-        if (!abortController.signal.aborted) {
-          reportRequestError(configDir, Date.now() - streamStart);
-        }
-        console.error(
-          `[${new Date().toISOString()}] Agent stream error:`,
-          err,
-        );
-        res.end();
-      });
+      .then(({ code, stderr: stderrOut }) => settleStream(code, stderrOut))
+      .catch(catchStream);
     return;
   }
 
@@ -1217,8 +1517,10 @@ export async function handleResponses(
 
   const abortController = new AbortController();
   abortOnClientDisconnect(res, abortController);
+  const account = configDir ? path.basename(configDir) : "default";
 
   let out;
+  let startError: unknown;
   try {
     out = await runAgentSync(
       config,
@@ -1230,17 +1532,54 @@ export async function handleResponses(
       configDir,
       abortController.signal,
       modelCatalogName,
+      mediaBlocks,
     );
+  } catch (error) {
+    startError = error;
   } finally {
     reportRequestEnd(configDir);
   }
   const syncLatency = Date.now() - syncStart;
 
-  if (out.stderr && isRateLimited(out.stderr)) {
+  if (startError) {
+    reportRequestError(configDir, syncLatency);
+    logTurnError(
+      { config, method, pathname, remoteAddress },
+      AGENT_START_FAILURE,
+      startError,
+    );
+    logAccountStats(config.verbose, getAccountStats());
+    json(res, AGENT_START_FAILURE.status, openAiErrorBody(AGENT_START_FAILURE));
+    return;
+  }
+  const result = out!;
+
+  if (result.stderr && isRateLimited(result.stderr)) {
     reportRateLimit(configDir, 60000);
   }
 
-  if (out.code !== 0) {
+  const content = result.stdout.trim();
+  if (hitPlanLimit({
+    text: content,
+    failed: result.code !== 0,
+    diagnostics: [result.stderr, result.error],
+  })) {
+    reportRequestError(configDir, syncLatency);
+    reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+    logTurnFailure(
+      config.sessionsLogPath,
+      method,
+      pathname,
+      remoteAddress,
+      PLAN_LIMIT_FAILURE,
+      `account ${account}, exit ${result.code}`,
+    );
+    logAccountStats(config.verbose, getAccountStats());
+    json(res, PLAN_LIMIT_FAILURE.status, openAiErrorBody(PLAN_LIMIT_FAILURE));
+    return;
+  }
+
+  if (result.code !== 0) {
     reportRequestError(configDir, syncLatency);
     logAccountStats(config.verbose, getAccountStats());
     const errMsg = logAgentError(
@@ -1248,18 +1587,15 @@ export async function handleResponses(
       method,
       pathname,
       remoteAddress,
-      out.code,
-      out.stderr,
+      result.code,
+      result.stderr,
       providerForConfigDir(configDir).label,
     );
-    json(res, 500, {
-      error: { message: errMsg, code: "cursor_cli_error" },
-    });
+    json(res, 500, openAiErrorBody(agentExitFailure(errMsg)));
     return;
   }
 
   reportRequestSuccess(configDir, syncLatency);
-  const content = out.stdout.trim();
   logTrafficResponse(config.verbose, config.verboseFull, model ?? cursorModel, content, false);
 
   const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));

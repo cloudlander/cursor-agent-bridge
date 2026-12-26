@@ -2,12 +2,46 @@
  * Fake ACP server. Tool scenarios act as an MCP HTTP client so tests exercise
  * the real proxy-owned MCP transport and parked tools/call lifecycle.
  */
-import { readFileSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync } from "node:fs";
+import { devNull } from "node:os";
 import { createInterface } from "node:readline";
+import { mkdirSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir, userInfo } from "node:os";
+import { join, resolve, sep } from "node:path";
 
-/** Unbuffered stderr so logs land in the pipe before the parent SIGKILLs. */
-function writeStderr(line) {
-  writeSync(2, line);
+/**
+ * Tests run with a throwaway home (vitest.setup.ts). If this agent child
+ * sees the real user home, or a config dir inside it, the proxy would hand
+ * it (and copy for it) the developer's real Cursor config: fail loudly.
+ */
+function realHomeReached() {
+  const realHome = realpathOrResolve(userInfo().homedir);
+  const inside = (dir) => {
+    const real = realpathOrResolve(dir);
+    return real === realHome || real.startsWith(`${realHome}${sep}`);
+  };
+  const xdg = process.env.XDG_CONFIG_HOME?.trim();
+  return (
+    realpathOrResolve(homedir()) === realHome ||
+    [process.env.CURSOR_CONFIG_DIR?.trim(), xdg && join(xdg, "cursor")].some(
+      (dir) => dir && inside(dir),
+    )
+  );
+}
+
+function realpathOrResolve(dir) {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+if (realHomeReached()) {
+  process.stderr.write(
+    "__FAKE_ACP_REAL_HOME__: test agent child reached the real user home or its Cursor config\n",
+  );
+  process.exit(70);
 }
 
 const scenario = process.env.FAKE_ACP_SCENARIO || "";
@@ -73,7 +107,7 @@ function cliModelArg() {
 }
 
 if (realCatalog && cliModelArg() && !realCatalog.sessions[cliModelArg()]) {
-  writeStderr(`Cannot use this model: ${cliModelArg()}.\n`);
+  process.stderr.write(`Cannot use this model: ${cliModelArg()}.\n`);
   process.exit(1);
 }
 
@@ -317,7 +351,7 @@ async function requestToolPermission(name, index) {
       },
     ],
   });
-  writeStderr(
+  process.stderr.write(
     `__FAKE_ACP_PERMISSION__:${JSON.stringify(response)}\n`,
   );
   if (response?.outcome?.optionId !== "allow-once") {
@@ -398,10 +432,58 @@ async function runBuiltinPermissionPrompt() {
       },
     ],
   });
-  writeStderr(
+  process.stderr.write(
     `__FAKE_ACP_PERMISSION__:${JSON.stringify(response)}\n`,
   );
   update("agent_message_chunk", { content: { text: "Builtin handled" } });
+}
+
+/**
+ * Ask the documented cursor/* blocking requests. The answer text is the JSON
+ * of each reply, sent on stdout so it cannot race the JSON-RPC reply.
+ */
+async function runCursorExtensionsPrompt() {
+  const requests = [
+    [
+      "cursor/ask_question",
+      {
+        toolCallId: "ask-1",
+        questions: [
+          {
+            id: "q1",
+            prompt: "Which?",
+            options: [
+              { id: "a", label: "A" },
+              { id: "b", label: "B" },
+            ],
+          },
+        ],
+      },
+    ],
+    [
+      "cursor/create_plan",
+      { toolCallId: "plan-1", plan: "# Plan", todos: [] },
+    ],
+  ];
+  const answers = {};
+  for (const [method, params] of requests) {
+    answers[method] = await askClient(method, params);
+  }
+  update("agent_message_chunk", { content: { text: JSON.stringify(answers) } });
+}
+
+/**
+ * "cursor_requests" sends the requests in FAKE_ACP_CURSOR_REQUESTS (a JSON
+ * array of { method, params }) one at a time. The answer text is the JSON
+ * array of the replies, in order.
+ */
+async function runCursorRequestsPrompt() {
+  const requests = JSON.parse(process.env.FAKE_ACP_CURSOR_REQUESTS ?? "[]");
+  const replies = [];
+  for (const { method, params } of requests) {
+    replies.push(await askClient(method, params));
+  }
+  update("agent_message_chunk", { content: { text: JSON.stringify(replies) } });
 }
 
 function parameterizedConfigResult(params) {
@@ -456,6 +538,97 @@ function isToolScenario() {
   return scenario.startsWith("tool_");
 }
 
+/**
+ * Fail like a CLI that rejects its flags or login: plain text on stdout and
+ * stderr, exit 1, no JSON-RPC reply. Exit only once both writes flushed.
+ */
+function failStartup() {
+  let unflushed = 2;
+  const exit = () => {
+    unflushed -= 1;
+    if (unflushed === 0) process.exit(1);
+  };
+  process.stdout.write("Error: Authentication required.\n", exit);
+  process.stderr.write("agent: unknown option '--bogus-flag'\n", exit);
+}
+
+/**
+ * "persist_model_config" saves model choices in the CLI config dir the way
+ * the real CLI does (#63): `--model` at startup, every set_config_option,
+ * and a store per session. The prompt answer is the JSON of the config dir
+ * the run used and the cli-config.json it found there at startup. It only
+ * writes inside the OS temp dir, so a test bug cannot reach a real ~/.cursor.
+ */
+function cliConfigDir() {
+  const explicit = process.env.CURSOR_CONFIG_DIR;
+  if (explicit?.trim()) return explicit;
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg?.trim()) return join(xdg, "cursor");
+  return join(homedir(), ".cursor");
+}
+
+function insideTmp(dir) {
+  return realpathOrResolve(dir).startsWith(`${realpathSync(tmpdir())}${sep}`);
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeConfigFile(name, transform) {
+  const dir = persistedConfig.dir;
+  if (!insideTmp(dir)) {
+    process.stderr.write(`__FAKE_ACP_REFUSED_WRITE__:${dir}\n`);
+    return;
+  }
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, name);
+  const next = transform(readJson(file) ?? {});
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  renameSync(temp, file);
+}
+
+function persistModelChoice(params) {
+  writeConfigFile("cli-config.json", (config) => ({
+    ...config,
+    selectedModel: { modelId: params?.value, parameters: [] },
+    modelParameters: { ...config.modelParameters, [params?.value]: [] },
+    hasChangedDefaultModel: true,
+    modelSelectionHistory: [params?.value, ...(config.modelSelectionHistory ?? [])],
+  }));
+  writeConfigFile("acp-config.json", (config) => ({
+    ...config,
+    selectedModelVariantId: params?.value,
+  }));
+}
+
+function persistSessionStore(sessionId) {
+  const store = join(persistedConfig.dir, "acp-sessions", sessionId);
+  if (!insideTmp(persistedConfig.dir)) return;
+  mkdirSync(store, { recursive: true });
+  writeFileSync(join(store, "store.db"), "");
+}
+
+const persistedConfig =
+  scenario === "persist_model_config"
+    ? {
+        dir: cliConfigDir(),
+        seen: readJson(join(cliConfigDir(), "cli-config.json")),
+      }
+    : undefined;
+if (persistedConfig && cliModelArg()) {
+  writeConfigFile("cli-config.json", (config) => ({
+    ...config,
+    model: { modelId: cliModelArg() },
+    hasChangedDefaultModel: true,
+  }));
+}
+
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   let msg;
@@ -477,7 +650,7 @@ rl.on("line", (line) => {
   if (msg.id == null || !msg.method) return;
 
   if (msg.method === "session/set_config_option") {
-    writeStderr(
+    process.stderr.write(
       `__FAKE_ACP_SET_CONFIG__:${JSON.stringify(msg.params)}\n`,
     );
   }
@@ -493,6 +666,21 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "initialize") {
+    if (scenario === "start_failure") {
+      failStartup();
+      return;
+    }
+    if (scenario === "closed_stdin_after_initialize") {
+      // Close before acknowledging initialize, so the parent cannot write
+      // session/new until the pipe reader is already gone.
+      rl.close();
+      closeSync(0);
+      // Keep fd 0 taken. Otherwise libuv can reuse it for an internal handle
+      // and abort when closing it ("Assertion failed: (fd > STDERR_FILENO)"
+      // on macOS), so the child dies before the parent ever sees EPIPE.
+      openSync(devNull, "r");
+      setTimeout(() => process.exit(1), 200);
+    }
     send({
       id: msg.id,
       result: {
@@ -511,9 +699,15 @@ rl.on("line", (line) => {
     send({ id: msg.id, result: {} });
     return;
   }
+  if (msg.method === "session/new" && persistedConfig) {
+    persistSessionStore("sess-1");
+  }
+  if (msg.method === "session/set_config_option" && persistedConfig) {
+    persistModelChoice(msg.params);
+  }
   if (msg.method === "session/new") {
     mcpServers = msg.params?.mcpServers ?? [];
-    writeStderr(
+    process.stderr.write(
       `__FAKE_ACP_MCP_SERVERS__:${JSON.stringify(mcpServers)}\n`,
     );
     send({ id: msg.id, result: sessionNewResult() });
@@ -537,6 +731,24 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "session/prompt") {
+    if (scenario === "plan_limit_text") {
+      // Cursor's answer once the plan is used up (#65), split like a stream.
+      update("agent_message_chunk", { content: { text: "Upgrade your " } });
+      update("agent_message_chunk", { content: { text: "plan to continue" } });
+      send({ id: msg.id, result: {} });
+      return;
+    }
+    if (scenario === "plan_limit_rpc_error") {
+      send({
+        id: msg.id,
+        error: {
+          code: -32603,
+          message: "Internal error",
+          data: { message: "Upgrade your plan to continue" },
+        },
+      });
+      return;
+    }
     if (realCatalog) {
       const values = Object.fromEntries(
         realOptions.map((option) => [option.id, option.currentValue]),
@@ -550,11 +762,65 @@ rl.on("line", (line) => {
       setTimeout(() => process.exit(7), 10);
       return;
     }
+    if (scenario === "hang_prompt") {
+      // Never answer, so the caller's abort or overall timeout ends the turn.
+      return;
+    }
+    if (scenario === "retriable_trailer") {
+      // The real CLI reports a stream that broke after the answer as one more
+      // chunk, then still ends the turn normally (#76).
+      update("agent_message_chunk", {
+        content: { text: "The image shows a red square." },
+      });
+      update("agent_message_chunk", {
+        content: { text: "\n\nError: RetriableError: WritableIterable is closed" },
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (persistedConfig) {
+      update("agent_message_chunk", {
+        content: {
+          text: JSON.stringify({
+            configDir: persistedConfig.dir,
+            seen: persistedConfig.seen,
+          }),
+        },
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (scenario === "retriable_trailer_after_tool_call") {
+      update("agent_message_chunk", { content: { text: "Let me look.\n\n" } });
+      update("tool_call", {
+        toolCallId: "read-1",
+        title: "Read image",
+        kind: "read",
+        status: "pending",
+      });
+      update("tool_call_update", { toolCallId: "read-1", status: "completed" });
+      update("agent_message_chunk", { content: { text: "It is a red square." } });
+      update("agent_message_chunk", {
+        content: { text: "\n\nError: RetriableError: WritableIterable is closed" },
+      });
+      send({ id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (scenario === "cursor_requests") {
+      runCursorRequestsPrompt().then(
+        () => send({ id: msg.id, result: { stopReason: "end_turn" } }),
+        (error) =>
+          send({ id: msg.id, error: { code: -32603, message: error.message } }),
+      );
+      return;
+    }
     const operation = isToolScenario()
       ? runToolPrompt(msg.params)
       : scenario === "builtin_permission"
         ? runBuiltinPermissionPrompt()
-        : Promise.resolve().then(async () => {
+        : scenario === "cursor_extensions"
+          ? runCursorExtensionsPrompt()
+          : Promise.resolve().then(async () => {
             if (scenario === "with_thought") {
               update("agent_thought_chunk", {
                 content: { text: "SECRET_THOUGHT" },
@@ -570,7 +836,7 @@ rl.on("line", (line) => {
     operation.then(
       () => send({ id: msg.id, result: {} }),
       (error) => {
-        writeStderr(`__FAKE_ACP_ERROR__:${error.stack ?? error}\n`);
+        process.stderr.write(`__FAKE_ACP_ERROR__:${error.stack ?? error}\n`);
         send({
           id: msg.id,
           error: { code: -32603, message: error.message },
