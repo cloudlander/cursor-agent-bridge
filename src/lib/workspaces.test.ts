@@ -124,7 +124,7 @@ describe("workspace registry", () => {
       fromWebChat: true,
     });
     expect(isolated.tempDir).toBeTruthy();
-    expect(isolated.workspaceDir).toBe(isolated.tempDir);
+    expect(isolated.workspaceDir).toBe(path.join(isolated.tempDir!, "workspace"));
     expect(isolated.record.id).toBe(created.id);
     fs.rmSync(isolated.tempDir!, { recursive: true, force: true });
 

@@ -1,6 +1,6 @@
 {
   "name": "cursor-agent-bridge",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Cursor Agent Bridge — OpenAI-compatible HTTP bridge to Cursor CLI agent mode (CAI-optimized deploy profile)",
   "private": false,
   "type": "module",

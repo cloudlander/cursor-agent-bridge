@@ -114,9 +114,20 @@ function notFound(res: http.ServerResponse): void {
   res.end("not found\n");
 }
 
-function safeJoin(root: string, rel: string): string | null {
-  const target = path.normalize(path.join(root, rel));
-  if (!target.startsWith(root)) return null;
+export function safeJoin(
+  root: string,
+  rel: string,
+  pathApi: path.PlatformPath = path,
+): string | null {
+  const target = pathApi.join(root, rel);
+  const fromRoot = pathApi.relative(root, target);
+  if (
+    fromRoot === ".." ||
+    fromRoot.startsWith(`..${pathApi.sep}`) ||
+    pathApi.isAbsolute(fromRoot)
+  ) {
+    return null;
+  }
   return target;
 }
 

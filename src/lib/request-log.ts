@@ -120,6 +120,12 @@ export function logAccountStats(verbose: boolean, stats: AccountStat[]): void {
   console.log(`${C.gray}└${"─".repeat(60)}┘${C.reset}`);
 }
 
+/** One step of a client-tool ACP turn: parked, resumed, rebuilt, closed. */
+export function logToolSession(verbose: boolean, message: string): void {
+  if (!verbose) return;
+  console.log(`${ts()} ${C.bold}${C.yellow}TOOL${C.reset} ${message}`);
+}
+
 function formatTrafficText(text: string, verboseFull: boolean, max: number): string {
   if (verboseFull) return text;
   return truncate(text.replace(/\n/g, "↵ "), max);
@@ -241,6 +247,29 @@ export function appendSessionLine(
 }
 
 /**
+ * One ERROR line in the sessions log: the failure's tag and the first 200
+ * characters of its detail, on one line.
+ */
+export function appendSessionError(
+  logPath: string,
+  method: string,
+  pathname: string,
+  remoteAddress: string,
+  tag: string,
+  detail: string,
+): void {
+  try {
+    const truncated = detail.trim().slice(0, 200).replace(/\n/g, " ");
+    fs.appendFileSync(
+      logPath,
+      `${new Date().toISOString()} ERROR ${method} ${pathname} ${remoteAddress} ${tag} ${truncated}\n`,
+    );
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
  * Log an agent execution error to console and sessions log.
  * Returns the error message for use in API responses.
  */
@@ -256,17 +285,43 @@ export function logAgentError(
 ): string {
   const errMsg = `${providerLabel} failed (exit ${exitCode}): ${stderr.trim()}`;
   console.error(`[${new Date().toISOString()}] Agent error: ${errMsg}`);
-  try {
-    const truncated = stderr.trim().slice(0, 200).replace(/\n/g, " ");
-    fs.appendFileSync(
-      logPath,
-      `${new Date().toISOString()} ERROR ${method} ${pathname} ${remoteAddress} agent_exit_${exitCode} ${truncated}\n`,
-    );
-  } catch {
-    /* ignore */
-  }
+  appendSessionError(
+    logPath,
+    method,
+    pathname,
+    remoteAddress,
+    `agent_exit_${exitCode}`,
+    stderr,
+  );
   return (
     reason?.trim() ||
     `The ${providerLabel} agent process exited with code ${exitCode}. See server logs for details.`
+  );
+}
+
+/**
+ * Log a failed turn the proxy reported to its client: its code and client
+ * message to the console, and to the sessions log its code with `detail`
+ * (server-side diagnostics, such as the CLI output of an agent that
+ * exited), or else the message.
+ */
+export function logTurnFailure(
+  logPath: string,
+  method: string,
+  pathname: string,
+  remoteAddress: string,
+  failure: { code: string; message: string },
+  detail?: string,
+): void {
+  console.error(
+    `[${new Date().toISOString()}] Agent turn failed (${failure.code}): ${failure.message}`,
+  );
+  appendSessionError(
+    logPath,
+    method,
+    pathname,
+    remoteAddress,
+    failure.code,
+    detail?.trim() || failure.message,
   );
 }

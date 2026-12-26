@@ -259,13 +259,13 @@ export function dynamicAppsMatches(
   const method = req.method ?? "GET";
   const pathname = pathnameOf(req);
   if (matchAppsApi(method, pathname)) return true;
-  if (config && catalogOwns(appsDirOf(config), pathname)) return true;
+  if (config?.sessionsLogPath && catalogOwns(appsDirOf(config), pathname)) return true;
   if (method !== "GET" && method !== "HEAD") return false;
   if (pathname === "/apps" || pathname.startsWith("/apps/")) return true;
   if (pathname.startsWith("/static/")) return true;
   const short = parseShortAppRoute(pathname);
   if (short === null) return false;
-  if (!config) return false;
+  if (!config?.sessionsLogPath) return false;
   return isRegisteredAppName(appsDirOf(config), short.name);
 }
 
@@ -641,9 +641,13 @@ export function handleDynamicApps(
   config: BridgeConfig,
 ): boolean {
   const pathname = pathnameOf(req);
-  const appsDir = appsDirOf(config);
   const api = matchAppsApi(req.method ?? "GET", pathname);
+  // Apps storage derives from config.sessionsLogPath; static assets under
+  // /static/ never read the config at all, so a config without a sessions
+  // log must not fail them.
+  const appsDir = config?.sessionsLogPath ? appsDirOf(config) : undefined;
   if (api) {
+    if (!appsDir) return false;
     handleAppsApi(req, res, appsDir, config, api);
     return true;
   }
@@ -662,6 +666,7 @@ export function handleDynamicApps(
       return true;
     }
 
+    if (!appsDir) return false;
     const catalogApp = readCatalogEntry(appsDir, appsRoute.name);
     if (catalogApp) {
       proxyCatalogApp(
@@ -686,6 +691,7 @@ export function handleDynamicApps(
 
   const shortRoute = parseShortAppRoute(pathname);
   if (shortRoute) {
+    if (!appsDir) return false;
     const catalogApp = readCatalogEntry(appsDir, shortRoute.name);
     if (catalogApp) {
       proxyCatalogApp(
@@ -716,15 +722,16 @@ export function handleDynamicApps(
   }
 
   const staticRoute = parseStaticAppRoute(pathname);
+  if (staticRoute && !appsDir) return false;
   if (staticRoute && req.method === "GET") {
-    if (serveAppFile(res, appsDir, staticRoute.name, staticRoute.rel)) {
+    if (serveAppFile(res, appsDir!, staticRoute.name, staticRoute.rel)) {
       return true;
     }
     return false;
   }
 
   if (staticRoute && req.method === "HEAD") {
-    if (!isRegisteredAppName(appsDir, staticRoute.name)) return false;
+    if (!isRegisteredAppName(appsDir!, staticRoute.name)) return false;
     res.writeHead(200);
     res.end();
     return true;

@@ -1,13 +1,21 @@
 import {
-  type AcpMcpServer,
+  AcpChildExitError,
   AcpConnection,
   resolvePermissionOption,
   type AcpConnectionOptions,
+  type AcpMcpServer,
   type AcpPermissionParams,
   type AcpSessionResult,
 } from "./acp-connection.js";
 import { createAssistantTextDeduper } from "./assistant-stream-dedupe.js";
+import type { AcpModelOptions } from "./acp-model.js";
 import { ClientToolBridge } from "./client-tool-bridge.js";
+import type { AcpPromptBlock } from "./media-input.js";
+import {
+  hitPlanLimit,
+  PlanLimitError,
+  PlanLimitHoldback,
+} from "./plan-limit.js";
 import type {
   ClientToolDefinition,
   ClientToolOutput,
@@ -35,7 +43,7 @@ export type ToolTurnResult =
       stderr: string;
     };
 
-export type AcpToolSessionOptions = {
+export type AcpToolSessionOptions = AcpModelOptions & {
   command: string;
   args: readonly string[];
   cwd: string;
@@ -43,14 +51,16 @@ export type AcpToolSessionOptions = {
   timeoutMs: number;
   spawnOptions?: { windowsVerbatimArguments?: boolean };
   skipAuthenticate?: boolean;
+  /** ACP `authenticate` method (default `cursor_login`). */
   authMethodId?: string;
+  /** Selected with `session/set_mode` after `session/new` when set. */
   sessionModeId?: string;
   /** Extra MCP servers for `session/new`, ahead of the client-tool bridge. */
   mcpServers?: readonly AcpMcpServer[];
   rawDebug?: boolean;
   signal?: AbortSignal;
+  /** Candidate model ids; the first is selected, the rest are aliases. */
   modelCandidates?: string[];
-  strictModel?: boolean;
   tools: readonly ClientToolDefinition[];
   requireToolCall?: boolean;
   maxParallelToolCalls?: number;
@@ -58,6 +68,18 @@ export type AcpToolSessionOptions = {
   autoApprovePermissions?: boolean;
   onClose?: () => void | Promise<void>;
 };
+
+/**
+ * The agent's tool calls broke a rule of the request: tool_choice required
+ * a call it never made, or it made more parallel calls than allowed. The
+ * message names only the rule, so clients may see it.
+ */
+export class ToolCallConstraintError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ToolCallConstraintError";
+  }
+}
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -70,6 +92,24 @@ function toolCallId(value: unknown): string | undefined {
   return typeof rec?.toolCallId === "string" ? rec.toolCallId : undefined;
 }
 
+/**
+ * Opens the prompt of every structured tool turn (#68). ACP has no way to
+ * hide the agent's built-in tools (session/new takes only cwd and MCP
+ * servers; the CLI's tool filters do not apply to `agent acp`), and the
+ * proxy rejects them, so the model is told where its tools are instead.
+ */
+function clientToolNote(
+  serverName: string,
+  tools: readonly ClientToolDefinition[],
+): string {
+  const names = tools.map((tool) => tool.name).join(", ");
+  return [
+    `Tool use: your tools for this task are the user's tools on the MCP server "${serverName}" (${names}).`,
+    "They run in the user's environment; use them for every action, such as running a command or reading or editing a file.",
+    "Your built-in tools (shell, file read/edit, search, web) are disabled in this session, so do not call them.",
+  ].join(" ");
+}
+
 export class AcpToolSession {
   readonly bridge: ClientToolBridge;
 
@@ -79,11 +119,14 @@ export class AcpToolSession {
   #sessionId?: string;
   #promptDone?: Promise<{ ok: true } | { ok: false; error: Error }>;
   #text = "";
+  #reasoning = "";
   #pushAgentText = createAssistantTextDeduper((delta) => {
     this.#text += delta;
-    this.#listener?.({ type: "text", text: delta });
+    const shown = this.#holdback.push(delta);
+    if (shown) this.#listener?.({ type: "text", text: shown });
   });
-  #reasoning = "";
+  /** Keeps the plan-limit reply out of the turn's streamed text (#65). */
+  #holdback = new PlanLimitHoldback();
   #listener?: (event: ToolTurnEvent) => void;
   #ttl?: ReturnType<typeof setTimeout>;
   #closed = false;
@@ -95,7 +138,7 @@ export class AcpToolSession {
     this.bridge = new ClientToolBridge(opts.tools);
   }
 
-  async start(prompt: string): Promise<void> {
+  async start(prompt: string, mediaBlocks?: AcpPromptBlock[]): Promise<void> {
     await this.bridge.start();
     try {
       const connectionOptions: AcpConnectionOptions = {
@@ -145,9 +188,13 @@ export class AcpToolSession {
         await this.#connection.setSessionMode(this.#sessionId, this.#opts.sessionModeId);
       }
       this.#armTtl();
-      const promptTurn = this.#connection.prompt(this.#sessionId, prompt, 0);
-      void promptTurn.catch(() => undefined);
-      this.#promptDone = promptTurn
+      const note = clientToolNote(this.bridge.serverName, this.#opts.tools);
+      const blocks = [
+        { type: "text" as const, text: `${note}\n\n${prompt}` },
+        ...(mediaBlocks ?? []),
+      ];
+      this.#promptDone = this.#connection
+        .prompt(this.#sessionId, blocks, 0)
         .then(() => ({ ok: true }) as const)
         .catch((error: unknown) => ({
           ok: false as const,
@@ -200,7 +247,7 @@ export class AcpToolSession {
           calls.length > this.#opts.maxParallelToolCalls
         ) {
           await this.close();
-          throw new Error(
+          throw new ToolCallConstraintError(
             `Agent emitted ${calls.length} parallel tool calls; maximum is ${this.#opts.maxParallelToolCalls}`,
           );
         }
@@ -212,18 +259,26 @@ export class AcpToolSession {
 
     const promptResult =
       winner.type === "prompt" ? winner.result : await this.#promptDone;
+    const stderr = this.#connection?.stderr ?? "";
+    // Cursor answers instead of failing when the plan is used up, which a
+    // required tool call would otherwise report as a missing call (#65).
+    if (this.#hitPlanLimit(promptResult, stderr)) {
+      await this.close();
+      throw new PlanLimitError();
+    }
     if (!promptResult.ok) {
       await this.close();
       throw promptResult.error;
     }
     if (this.#opts.requireToolCall && this.bridge.totalCalls === 0) {
       await this.close();
-      throw new Error("Agent completed without the required tool call");
+      throw new ToolCallConstraintError(
+        "Agent completed without the required tool call",
+      );
     }
     this.#terminal = true;
     const { text, reasoning } = this.#drainOutput();
     await this.#connection?.whenPermissionsIdle();
-    const stderr = this.#connection?.stderr ?? "";
     await this.close();
     return {
       status: "completed",
@@ -245,40 +300,39 @@ export class AcpToolSession {
     return this.collect(listener);
   }
 
+  /**
+   * Cancel the turn, kill the agent and release the run's dirs. Every call
+   * waits for the same teardown, so a caller that comes second (shutdown,
+   * after a TTL or abort started it) still knows when it is done (#90).
+   */
   close(): Promise<void> {
     this.#closing ??= this.#teardown();
     return this.#closing;
   }
 
   async #teardown(): Promise<void> {
-    try {
-      this.#closed = true;
-      if (this.#ttl) clearTimeout(this.#ttl);
-      this.#listener = undefined;
-      void this.#promptDone?.catch(() => undefined);
-      this.bridge.rejectAll(new Error("ACP tool session closed"));
-      if (this.#connection && this.#sessionId) {
-        await this.#connection.cancelSession(this.#sessionId).catch(() => undefined);
-      }
-      await this.#connection?.close("SIGKILL").catch(() => undefined);
-      await this.bridge.close().catch(() => undefined);
-      await this.#opts.onClose?.();
-    } catch {
-      // Best-effort shutdown (TTL, abort, or duplicate close).
+    this.#closed = true;
+    if (this.#ttl) clearTimeout(this.#ttl);
+    this.#listener = undefined;
+    this.bridge.rejectAll(new Error("ACP tool session closed"));
+    if (this.#connection && this.#sessionId) {
+      await this.#connection.cancelSession(this.#sessionId).catch(() => undefined);
     }
+    await this.#connection?.close("SIGKILL").catch(() => undefined);
+    await this.bridge.close().catch(() => undefined);
+    await this.#opts.onClose?.();
   }
 
   async #setModel(session: AcpSessionResult): Promise<void> {
     if (!this.#connection || !this.#sessionId) return;
     const candidates = (this.#opts.modelCandidates ?? []).filter(Boolean);
-    if (candidates.length === 0) return;
+    const request =
+      candidates.length > 0
+        ? { model: candidates[0], modelAliases: candidates.slice(1), strictModel: this.#opts.strictModel }
+        : { model: this.#opts.model, modelAliases: this.#opts.modelAliases, strictModel: this.#opts.strictModel };
     await this.#connection.configureSessionModel(
       this.#sessionId,
-      {
-        model: candidates[0],
-        modelAliases: candidates.slice(1),
-        strictModel: this.#opts.strictModel,
-      },
+      request,
       session,
     );
   }
@@ -308,7 +362,28 @@ export class AcpToolSession {
     const reasoning = this.#reasoning.trim();
     this.#text = "";
     this.#reasoning = "";
+    // The next turn's answer starts over; held text is part of `text`.
+    this.#holdback = new PlanLimitHoldback();
     return { text, reasoning };
+  }
+
+  /** Whether the finished prompt was Cursor's plan-limit answer or error. */
+  #hitPlanLimit(
+    prompt: { ok: true } | { ok: false; error: Error },
+    stderr: string,
+  ): boolean {
+    return hitPlanLimit({
+      text: this.#text,
+      failed: !prompt.ok,
+      diagnostics: prompt.ok
+        ? [stderr]
+        : [
+            prompt.error.message,
+            prompt.error instanceof AcpChildExitError
+              ? prompt.error.diagnostics
+              : stderr,
+          ],
+    });
   }
 
   #waitForToolBatch(signal: AbortSignal): Promise<"ready" | "aborted"> {
@@ -339,7 +414,7 @@ export class AcpToolSession {
     if (this.#ttl) clearTimeout(this.#ttl);
     if (this.#opts.timeoutMs <= 0) return;
     this.#ttl = setTimeout(() => {
-      void this.close().catch(() => undefined);
+      void this.close();
     }, this.#opts.timeoutMs);
     this.#ttl.unref?.();
   }

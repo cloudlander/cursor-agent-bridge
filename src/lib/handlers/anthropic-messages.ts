@@ -26,6 +26,7 @@ import { resolveModelForExecution } from "../model-map.js";
 import { normalizeModelId, toolsToSystemText } from "../openai.js";
 import {
   logAgentError,
+  logToolSession,
   logAccountAssigned,
   logAccountStats,
   logModelResolution,
@@ -63,6 +64,7 @@ import {
 import { abortOnClientDisconnect } from "../client-disconnect.js";
 import {
   anthropicToolOutputs,
+  droppedToolsNote,
   parseAnthropicFunctionTools,
   resolveToolChoice,
   type PendingClientToolCall,
@@ -73,6 +75,28 @@ import {
   type ToolSessionRecord,
   type ToolSessionRegistry,
 } from "../tool-session-registry.js";
+import { prepareRequestMedia } from "../media-input.js";
+import {
+  hitPlanLimit,
+  PLAN_LIMIT_CODE,
+  PLAN_LIMIT_PENALTY_MS,
+  PlanLimitError,
+  PlanLimitHoldback,
+} from "../plan-limit.js";
+import {
+  AGENT_START_FAILURE,
+  agentExitFailure,
+  anthropicErrorBody,
+  PLAN_LIMIT_FAILURE,
+  toolTurnFailure,
+  type AgentFailure,
+} from "./agent-failure.js";
+import { AcpChildExitError } from "../acp-connection.js";
+import { removeChatOnlyTempDir, WorkspaceError } from "../workspace.js";
+import { logTurnError } from "./agent-turn.js";
+import { logTurnFailure } from "../request-log.js";
+import { sendsPromptOnStdin } from "../prompt-delivery.js";
+import * as path from "node:path";
 
 function isRateLimited(stderr: string): boolean {
   return /\b429\b|rate.?limit|too many requests/i.test(stderr);
@@ -284,13 +308,15 @@ export async function handleAnthropicMessages(
   let maxParallelToolCalls: number | undefined;
   let submittedToolOutputs;
   try {
-    const parsedTools = parseAnthropicFunctionTools(body.tools);
-    const choice = resolveToolChoice(parsedTools, body.tool_choice, {
-      anthropic: true,
+    const parsed = parseAnthropicFunctionTools(body.tools);
+    const ignored = droppedToolsNote(parsed.dropped);
+    if (ignored) logToolSession(config.verbose, ignored);
+    const choice = resolveToolChoice(parsed.tools, body.tool_choice, {
       parallelToolCalls:
         body.tool_choice?.disable_parallel_tool_use === true
           ? false
           : undefined,
+      dropped: parsed.dropped,
     });
     selectedTools = choice.tools;
     toolInstruction = choice.instruction;
@@ -396,11 +422,6 @@ export async function handleAnthropicMessages(
   const systemWithTools = [cleanSystemText, toolsText, toolInstruction]
     .filter(Boolean)
     .join("\n\n");
-  const prompt = buildPromptFromAnthropicMessages(
-    cleanMessages,
-    systemWithTools as AnthropicMessagesRequest["system"],
-  );
-
   if (body.max_tokens == null || typeof body.max_tokens !== "number") {
     json(res, 400, {
       error: {
@@ -410,6 +431,28 @@ export async function handleAnthropicMessages(
     });
     return;
   }
+
+  const media = await prepareRequestMedia(cleanMessages, {
+    useAcp: config.useAcp,
+    resumesToolSession: config.useAcp && submittedToolOutputs.length > 0,
+  });
+  if (!media.ok) {
+    json(
+      res,
+      422,
+      anthropicErrorBody({
+        status: 422,
+        code: "unsupported_media",
+        message: media.error,
+      }),
+    );
+    return;
+  }
+  const mediaBlocks = media.blocks;
+  const prompt = buildPromptFromAnthropicMessages(
+    media.items,
+    systemWithTools as AnthropicMessagesRequest["system"],
+  );
 
   const trafficMessages: TrafficMessage[] = [];
   if (cleanSystem) {
@@ -491,20 +534,32 @@ export async function handleAnthropicMessages(
       );
     } catch (error) {
       reportRequestError(configDir, Date.now() - startedAt);
+      const failure = toolTurnFailure(error);
+      if (failure.code === PLAN_LIMIT_CODE) {
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+      }
+      if (error instanceof ToolSessionError) {
+        // The client's own request: no logging.
+      } else if (error instanceof AcpChildExitError || error instanceof PlanLimitError) {
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          failure,
+          error instanceof AcpChildExitError ? error.diagnostics : undefined,
+        );
+      } else {
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          failure,
+          error,
+        );
+      }
       if (!res.headersSent) {
-        json(res, error instanceof ToolSessionError ? error.status : 500, {
-          error: {
-            type: "api_error",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        });
+        json(res, failure.status, anthropicErrorBody(failure));
       } else if (!res.writableEnded) {
-        writeAnthropicEvent(res, "error", {
-          error: {
-            type: "api_error",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        });
+        writeAnthropicEvent(res, "error", anthropicErrorBody(failure));
         res.end();
       }
     } finally {
@@ -562,10 +617,14 @@ export async function handleAnthropicMessages(
     workspaceDir = ws.workspaceDir;
     tempDir = ws.tempDir;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "Invalid workspace";
-    json(res, 400, {
-      error: { type: "invalid_request_error", message: msg },
-    });
+    // Anything else is the proxy's fault: the request listener answers it
+    // as a safe 500 and logs the detail.
+    if (!(e instanceof WorkspaceError)) throw e;
+    json(res, 400, anthropicErrorBody({
+      status: 400,
+      code: "invalid_workspace",
+      message: e instanceof Error ? e.message : "Invalid workspace",
+    }));
     return;
   }
 
@@ -594,13 +653,12 @@ export async function handleAnthropicMessages(
     cwd: workspaceDir,
   });
   if (!fit.ok) {
-    json(res, 500, {
-      error: {
-        type: "api_error",
-        message: fit.error,
-        code: "windows_cmdline_limit",
-      },
-    });
+    removeChatOnlyTempDir(tempDir);
+    json(res, 500, anthropicErrorBody({
+      status: 500,
+      code: "windows_cmdline_limit",
+      message: fit.error,
+    }));
     return;
   }
   if (fit.truncated) {
@@ -609,15 +667,14 @@ export async function handleAnthropicMessages(
   // When the prompt is delivered via stdin (or ACP), keep it OUT of argv,
   // otherwise a long prompt still blows past the kernel ARG_MAX (spawn E2BIG
   // on Linux). fit.args appends the full prompt for the argv path only.
-  const cmdArgs =
-    config.promptViaStdin || config.useAcp ? fixedArgs : fit.args;
+  const viaStdin = sendsPromptOnStdin(config, agentPrompt);
+  const cmdArgs = viaStdin ? fixedArgs : fit.args;
 
   const truncatedHeaders = fit.truncated
     ? { "X-Cursor-Proxy-Prompt-Truncated": "true" }
     : undefined;
 
-  const promptForAgent =
-    config.promptViaStdin || config.useAcp ? agentPrompt : undefined;
+  const promptForAgent = viaStdin ? agentPrompt : undefined;
 
   const picked = pickV1Account(claudeRoute ? "claude" : "cursor");
   if (!picked) {
@@ -640,6 +697,7 @@ export async function handleAnthropicMessages(
         effectiveChatOnly,
         cmdArgs,
         prompt: agentPrompt,
+        mediaBlocks,
         tools: selectedTools,
         tempDir,
         configDir,
@@ -692,20 +750,32 @@ export async function handleAnthropicMessages(
         await record.session.close().catch(() => undefined);
       }
       reportRequestError(configDir, Date.now() - startedAt);
+      const failure = toolTurnFailure(error);
+      if (failure.code === PLAN_LIMIT_CODE) {
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+      }
+      if (error instanceof ToolSessionError) {
+        // The client's own request: no logging.
+      } else if (error instanceof AcpChildExitError || error instanceof PlanLimitError) {
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          failure,
+          error instanceof AcpChildExitError ? error.diagnostics : undefined,
+        );
+      } else {
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          failure,
+          error,
+        );
+      }
       if (!res.headersSent) {
-        json(res, 500, {
-          error: {
-            type: "api_error",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        });
+        json(res, failure.status, anthropicErrorBody(failure));
       } else if (!res.writableEnded) {
-        writeAnthropicEvent(res, "error", {
-          error: {
-            type: "api_error",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        });
+        writeAnthropicEvent(res, "error", anthropicErrorBody(failure));
         res.end();
       }
     } finally {
@@ -722,24 +792,30 @@ export async function handleAnthropicMessages(
       /* client disconnected mid-stream */
     });
 
-    const writeEvent = (evt: object) => {
-      res.write(`data: ${JSON.stringify(evt)}\n\n`);
+    let blockOpen = false;
+    const openBlock = () => {
+      if (blockOpen) return;
+      blockOpen = true;
+      writeAnthropicEvent(res, "content_block_start", {
+        index: 0,
+        content_block: { type: "text", text: "" },
+      });
     };
 
-    writeEvent({
-      type: "message_start",
+    writeAnthropicEvent(res, "message_start", {
       message: {
         id: msgId,
         type: "message",
         role: "assistant",
         model: displayModel ?? cursorModel,
         content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: {
+          input_tokens: Math.max(1, Math.round(agentPrompt.length / 4)),
+          output_tokens: 0,
+        },
       },
-    });
-    writeEvent({
-      type: "content_block_start",
-      index: 0,
-      content_block: { type: "text", text: "" },
     });
 
     logAccountAssigned(configDir);
@@ -748,145 +824,167 @@ export async function handleAnthropicMessages(
 
     const abortController = new AbortController();
     abortOnClientDisconnect(res, abortController);
+    const account = configDir ? path.basename(configDir) : "default";
 
-    if (config.useAcp && typeof promptForAgent === "string") {
-      let accumulated = "";
-      const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
-        accumulated += text;
-        writeEvent({
-          type: "content_block_delta",
+    const holdback = new PlanLimitHoldback();
+    let accumulated = "";
+    let settled = false;
+    const writeError = (failure: AgentFailure) => {
+      if (settled) return;
+      settled = true;
+      stopKeepalive();
+      if (!res.writableEnded && !res.destroyed) {
+        writeAnthropicEvent(res, "error", anthropicErrorBody(failure));
+      }
+    };
+    const writeCompletion = () => {
+      if (settled) return;
+      settled = true;
+      stopKeepalive();
+      const held = holdback.release();
+      if (held) {
+        openBlock();
+        writeAnthropicEvent(res, "content_block_delta", {
           index: 0,
-          delta: { type: "text_delta", text },
+          delta: { type: "text_delta", text: held },
         });
+      }
+      const normalized = normalizeAssistantReplyText(accumulated);
+      logTrafficResponse(
+        config.verbose,
+        config.verboseFull,
+        model ?? cursorModel,
+        normalized,
+        true,
+      );
+      recordProxyUsage(
+        config.sessionsLogPath,
+        pathname,
+        displayModel ?? cursorModel,
+        Math.max(1, Math.round(agentPrompt.length / 4)),
+        Math.max(1, Math.round(normalized.length / 4)),
+      );
+      openBlock();
+      writeAnthropicEvent(res, "content_block_stop", { index: 0 });
+      writeAnthropicEvent(res, "message_delta", {
+        delta: { stop_reason: "end_turn", stop_sequence: null },
+        usage: {
+          output_tokens: Math.max(1, Math.round(normalized.length / 4)),
+        },
       });
+      writeAnthropicEvent(res, "message_stop", {});
+    };
+    const pushHeldText = createGuardedAssistantTextEmitter((text) => {
+      accumulated += text;
+      const shown = holdback.push(text);
+      if (shown) {
+        openBlock();
+        writeAnthropicEvent(res, "content_block_delta", {
+          index: 0,
+          delta: { type: "text_delta", text: shown },
+        });
+      }
+    });
+
+    const handleRun = (code: number, stderrOut: string) => {
+      stopKeepalive();
+      const latencyMs = Date.now() - streamStart;
+      reportRequestEnd(configDir);
+
+      if (stderrOut && isRateLimited(stderrOut)) {
+        reportRateLimit(configDir, 60000);
+      }
+      if (abortController.signal.aborted) {
+        /* client disconnected — do not count as success or failure */
+        logAccountStats(config.verbose, getAccountStats());
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const text = normalizeAssistantReplyText(accumulated);
+      if (
+        hitPlanLimit({ text, failed: code !== 0, diagnostics: [stderrOut] })
+      ) {
+        reportRequestError(configDir, latencyMs);
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          PLAN_LIMIT_FAILURE,
+          `account ${account}, exit ${code}`,
+        );
+        writeError(PLAN_LIMIT_FAILURE);
+        logAccountStats(config.verbose, getAccountStats());
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (code !== 0) {
+        reportRequestError(configDir, latencyMs);
+        const publicMsg = logAgentError(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          code,
+          stderrOut,
+          providerForConfigDir(configDir).label,
+        );
+        writeError(agentExitFailure(publicMsg));
+        logAccountStats(config.verbose, getAccountStats());
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      reportRequestSuccess(configDir, latencyMs);
+      writeCompletion();
+      logAccountStats(config.verbose, getAccountStats());
+      if (!res.writableEnded) res.end();
+    };
+
+    const handleStartError = (err: unknown) => {
+      stopKeepalive();
+      reportRequestEnd(configDir);
+      if (!abortController.signal.aborted) {
+        reportRequestError(configDir, Date.now() - streamStart);
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          AGENT_START_FAILURE,
+          err,
+        );
+        writeError(AGENT_START_FAILURE);
+      }
+      logAccountStats(config.verbose, getAccountStats());
+      if (!res.writableEnded) res.end();
+    };
+
+    if (config.useAcp || Array.isArray(promptForAgent)) {
       runAgentStream(
         config,
         workspaceDir,
         effectiveChatOnly,
         cmdArgs,
-        pushAssistantText,
+        pushHeldText,
         tempDir,
         promptForAgent,
         configDir,
         abortController.signal,
         modelCatalogName,
+        mediaBlocks,
       )
-        .then(({ code, stderr: stderrOut }) => {
-          stopKeepalive();
-          const latencyMs = Date.now() - streamStart;
-          reportRequestEnd(configDir);
-
-          if (stderrOut && isRateLimited(stderrOut)) {
-            reportRateLimit(configDir, 60000);
-          }
-
-          if (!abortController.signal.aborted) {
-            if (code !== 0) {
-              reportRequestError(configDir, latencyMs);
-              const publicMsg = logAgentError(
-                config.sessionsLogPath,
-                method,
-                pathname,
-                remoteAddress,
-                code,
-                stderrOut,
-                providerForConfigDir(configDir).label,
-              );
-              writeEvent({
-                type: "error",
-                error: { type: "api_error", message: publicMsg },
-              });
-            } else {
-              reportRequestSuccess(configDir, latencyMs);
-              const normalizedAccumulated =
-                normalizeAssistantReplyText(accumulated);
-              logTrafficResponse(
-                config.verbose,
-                config.verboseFull,
-                model ?? cursorModel,
-                normalizedAccumulated,
-                true,
-              );
-              recordProxyUsage(
-                config.sessionsLogPath,
-                pathname,
-                displayModel ?? cursorModel,
-                Math.max(1, Math.round(agentPrompt.length / 4)),
-                Math.max(1, Math.round(normalizedAccumulated.length / 4)),
-              );
-              writeEvent({ type: "content_block_stop", index: 0 });
-              writeEvent({
-                type: "message_delta",
-                delta: { stop_reason: "end_turn", stop_sequence: null },
-                usage: { output_tokens: 0 },
-              });
-              writeEvent({ type: "message_stop" });
-            }
-          }
-          logAccountStats(config.verbose, getAccountStats());
-          res.end();
-        })
-        .catch((err) => {
-          stopKeepalive();
-          reportRequestEnd(configDir);
-          if (!abortController.signal.aborted) {
-            reportRequestError(configDir, Date.now() - streamStart);
-          }
-          console.error(
-            `[${new Date().toISOString()}] Agent stream error:`,
-            err,
-          );
-          if (!abortController.signal.aborted) {
-            writeEvent({
-              type: "error",
-              error: {
-                type: "api_error",
-                message: "The Cursor agent stream failed. See server logs for details.",
-              },
-            });
-          }
-          res.end();
-        });
+        .then(({ code, stderr }) => handleRun(code, stderr))
+        .catch(handleStartError);
       return;
     }
 
-    let accumulated = "";
-    const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
-      accumulated += text;
-      writeEvent({
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "text_delta", text },
-      });
+    const parseLine = createStreamParser(pushHeldText, () => {
+      // The CLI's result line: the answer is done. The plan-limit reply is
+      // held back until this line rules it in or out.
+      if (holdback.heldReply) {
+        writeError(PLAN_LIMIT_FAILURE);
+        return;
+      }
+      writeCompletion();
     });
-    const parseLine = createStreamParser(
-      pushAssistantText,
-      () => {
-        const normalizedAccumulated =
-          normalizeAssistantReplyText(accumulated);
-        logTrafficResponse(
-          config.verbose,
-          config.verboseFull,
-          model ?? cursorModel,
-          normalizedAccumulated,
-          true,
-        );
-        recordProxyUsage(
-          config.sessionsLogPath,
-          pathname,
-          displayModel ?? cursorModel,
-          Math.max(1, Math.round(agentPrompt.length / 4)),
-          Math.max(1, Math.round(normalizedAccumulated.length / 4)),
-        );
-        writeEvent({ type: "content_block_stop", index: 0 });
-        writeEvent({
-          type: "message_delta",
-          delta: { stop_reason: "end_turn", stop_sequence: null },
-          usage: { output_tokens: 0 },
-        });
-        writeEvent({ type: "message_stop" });
-      },
-    );
 
     runAgentStream(
       config,
@@ -899,47 +997,10 @@ export async function handleAnthropicMessages(
       configDir,
       abortController.signal,
       modelCatalogName,
+      mediaBlocks,
     )
-      .then(({ code, stderr: stderrOut }) => {
-        stopKeepalive();
-        const latencyMs = Date.now() - streamStart;
-        reportRequestEnd(configDir);
-
-        if (stderrOut && isRateLimited(stderrOut)) {
-          reportRateLimit(configDir, 60000);
-        }
-
-        if (abortController.signal.aborted) {
-          /* client disconnected — do not count as success or failure */
-        } else if (code !== 0) {
-          reportRequestError(configDir, latencyMs);
-          logAgentError(
-            config.sessionsLogPath,
-            method,
-            pathname,
-            remoteAddress,
-            code,
-            stderrOut,
-            providerForConfigDir(configDir).label,
-          );
-        } else {
-          reportRequestSuccess(configDir, latencyMs);
-        }
-        logAccountStats(config.verbose, getAccountStats());
-        res.end();
-      })
-      .catch((err) => {
-        stopKeepalive();
-        reportRequestEnd(configDir);
-        if (!abortController.signal.aborted) {
-          reportRequestError(configDir, Date.now() - streamStart);
-        }
-        console.error(
-          `[${new Date().toISOString()}] Agent stream error:`,
-          err,
-        );
-        res.end();
-      });
+      .then(({ code, stderr }) => handleRun(code, stderr))
+      .catch(handleStartError);
     return;
   }
 
@@ -949,8 +1010,10 @@ export async function handleAnthropicMessages(
 
   const abortController = new AbortController();
   abortOnClientDisconnect(res, abortController);
+  const account = configDir ? path.basename(configDir) : "default";
 
   let out;
+  let startError: unknown;
   try {
     out = await runAgentSync(
       config,
@@ -962,17 +1025,56 @@ export async function handleAnthropicMessages(
       configDir,
       abortController.signal,
       modelCatalogName,
+      mediaBlocks,
     );
+  } catch (error) {
+    startError = error;
   } finally {
     reportRequestEnd(configDir);
   }
   const syncLatency = Date.now() - syncStart;
 
-  if (out.stderr && isRateLimited(out.stderr)) {
+  if (startError) {
+    reportRequestError(configDir, syncLatency);
+    logTurnError(
+      { config, method, pathname, remoteAddress },
+      AGENT_START_FAILURE,
+      startError,
+    );
+    logAccountStats(config.verbose, getAccountStats());
+    json(res, AGENT_START_FAILURE.status, anthropicErrorBody(AGENT_START_FAILURE));
+    return;
+  }
+  const result = out!;
+
+  if (result.stderr && isRateLimited(result.stderr)) {
     reportRateLimit(configDir, 60000);
   }
 
-  if (out.code !== 0) {
+  const content = normalizeAssistantReplyText(result.stdout.trim());
+  if (
+    hitPlanLimit({
+      text: content,
+      failed: result.code !== 0,
+      diagnostics: [result.stderr, result.error],
+    })
+  ) {
+    reportRequestError(configDir, syncLatency);
+    reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+    logTurnFailure(
+      config.sessionsLogPath,
+      method,
+      pathname,
+      remoteAddress,
+      PLAN_LIMIT_FAILURE,
+      `account ${account}, exit ${result.code}`,
+    );
+    logAccountStats(config.verbose, getAccountStats());
+    json(res, PLAN_LIMIT_FAILURE.status, anthropicErrorBody(PLAN_LIMIT_FAILURE));
+    return;
+  }
+
+  if (result.code !== 0) {
     reportRequestError(configDir, syncLatency);
     logAccountStats(config.verbose, getAccountStats());
     const errMsg = logAgentError(
@@ -980,18 +1082,15 @@ export async function handleAnthropicMessages(
       method,
       pathname,
       remoteAddress,
-      out.code,
-      out.stderr,
+      result.code,
+      result.stderr,
       providerForConfigDir(configDir).label,
     );
-    json(res, 500, {
-      error: { type: "api_error", message: errMsg, code: "cursor_cli_error" },
-    });
+    json(res, 500, anthropicErrorBody(agentExitFailure(errMsg)));
     return;
   }
 
   reportRequestSuccess(configDir, syncLatency);
-  const content = out.stdout.trim();
   logTrafficResponse(config.verbose, config.verboseFull, model ?? cursorModel, content, false);
   logAccountStats(config.verbose, getAccountStats());
   const inTok = Math.max(1, Math.round(agentPrompt.length / 4));

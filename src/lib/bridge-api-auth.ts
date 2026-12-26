@@ -1,8 +1,8 @@
 import * as crypto from "node:crypto";
 import type * as http from "node:http";
 
-import { anthropicErrorBody, isAnthropicApiPath } from "./claude-code-api.js";
 import type { BridgeConfig } from "./config.js";
+import type { AgentFailure } from "./handlers/agent-failure.js";
 import { extractBridgeApiKey, json } from "./http.js";
 
 /** Paths that require `CURSOR_BRIDGE_API_KEY` when configured. Dashboard, chat, and plugins are excluded. */
@@ -46,46 +46,81 @@ export function passesCaiApplicationInboundAuth(
   return !cdswBypassAuthentication;
 }
 
+/**
+ * Compares two keys in constant time. Both are hashed first, so
+ * timingSafeEqual gets inputs of one length and the time taken does not
+ * reveal the required key's length either.
+ */
+function keysEqual(presented: string, required: string): boolean {
+  const digest = (key: string) =>
+    crypto.createHash("sha256").update(key, "utf8").digest();
+  return crypto.timingSafeEqual(digest(presented), digest(required));
+}
+
+/**
+ * A request without the key CURSOR_BRIDGE_API_KEY requires. The code is the
+ * one OpenAI sends for a bad key, and Anthropic's error type for a 401 is
+ * authentication_error.
+ */
+const MISSING_API_KEY: AgentFailure = {
+  status: 401,
+  code: "invalid_api_key",
+  message:
+    "Missing API key. Send it in an 'Authorization: Bearer <key>' or an 'x-api-key: <key>' header.",
+};
+
+const INVALID_API_KEY: AgentFailure = {
+  status: 401,
+  code: "invalid_api_key",
+  message: "Invalid API key",
+};
+
 export function bridgeApiKeyMatches(
   req: http.IncomingMessage,
   expected: string,
 ): boolean {
-  const token = extractBridgeApiKey(req) ?? "";
-  const a = Buffer.from(token, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const token = extractBridgeApiKey(req);
+  if (!token) return false;
+  return keysEqual(token, expected);
 }
 
-export function rejectBridgeApiKey(
+/**
+ * Why a request's API key is refused, or undefined when it is accepted.
+ * Every route takes the key in either header: the key is the secret, not
+ * the header that carries it, and Anthropic SDKs send `x-api-key` to
+ * GET /v1/models as well as to /v1/messages.
+ */
+export function bridgeApiKeyFailure(
   req: http.IncomingMessage,
-  res: http.ServerResponse,
-): void {
-  const pathname = (req.url ?? "/").split("?")[0] ?? "/";
-  if (isAnthropicApiPath(pathname)) {
-    json(res, 401, anthropicErrorBody("authentication_error", "invalid x-api-key"));
-    return;
+  config: BridgeConfig,
+  pathname: string,
+): AgentFailure | undefined {
+  const key = config.requiredKey;
+  if (!key || !pathRequiresBridgeApiKey(pathname)) return undefined;
+  if (remoteUserPermIsUnauthorized(req)) return INVALID_API_KEY;
+  if (passesCaiApplicationInboundAuth(config.cdswBypassAuthentication)) {
+    return undefined;
   }
-  json(res, 401, {
-    error: { message: "Invalid API key", code: "unauthorized" },
-  });
+  const presented = extractBridgeApiKey(req);
+  if (presented === undefined) return MISSING_API_KEY;
+  return keysEqual(presented, key) ? undefined : INVALID_API_KEY;
 }
 
+/**
+ * Compatibility wrapper used by the dashboard and auth tests: answers the
+ * refusal in the proxy's own error shape and reports whether the request may
+ * proceed.
+ */
 export function enforceBridgeApiKeyIfRequired(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   config: BridgeConfig,
   pathname: string,
 ): boolean {
-  const key = config.requiredKey;
-  if (!key || !pathRequiresBridgeApiKey(pathname)) return true;
-  if (remoteUserPermIsUnauthorized(req)) {
-    rejectBridgeApiKey(req, res);
-    return false;
-  }
-  if (passesCaiApplicationInboundAuth(config.cdswBypassAuthentication)) {
-    return true;
-  }
-  if (bridgeApiKeyMatches(req, key)) return true;
-  rejectBridgeApiKey(req, res);
+  const failure = bridgeApiKeyFailure(req, config, pathname);
+  if (!failure) return true;
+  json(res, failure.status, {
+    error: { message: failure.message, code: failure.code },
+  });
   return false;
 }

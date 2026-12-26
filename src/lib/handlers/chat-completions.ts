@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
+import * as path from "node:path";
 
 import type { BridgeConfig } from "../config.js";
 import type { CursorExecutionMode } from "../execution-mode.js";
@@ -31,6 +32,7 @@ import {
   logAccountAssigned,
   logAccountStats,
   logModelResolution,
+  logToolSession,
   logTrafficRequest,
   logTrafficResponse,
   type TrafficMessage,
@@ -76,8 +78,10 @@ import {
   fitPromptToWinCmdline,
   warnPromptTruncated,
 } from "../win-cmdline-limit.js";
+import { sendsPromptOnStdin } from "../prompt-delivery.js";
 import {
   chatToolOutputs,
+  droppedToolsNote,
   parseOpenAiFunctionTools,
   resolveToolChoice,
   type PendingClientToolCall,
@@ -111,6 +115,27 @@ import {
 } from "../chat-attachments.js";
 import type { AcpPromptBlock } from "../acp-client.js";
 import { estimateContextWindowUsageFromMessages } from "../acp-context-usage.js";
+import { prepareRequestMedia } from "../media-input.js";
+import {
+  hitPlanLimit,
+  PLAN_LIMIT_CODE,
+  PLAN_LIMIT_PENALTY_MS,
+  PlanLimitError,
+  PlanLimitHoldback,
+} from "../plan-limit.js";
+import {
+  AGENT_START_FAILURE,
+  agentExitFailure,
+  PLAN_LIMIT_FAILURE,
+  openAiErrorBody,
+  toolTurnFailure,
+  type AgentFailure,
+} from "./agent-failure.js";
+import { AcpChildExitError } from "../acp-connection.js";
+import { ToolCallConstraintError } from "../acp-tool-session.js";
+import { logTurnFailure } from "../request-log.js";
+import { logTurnError } from "./agent-turn.js";
+import { removeChatOnlyTempDir, WorkspaceError } from "../workspace.js";
 
 /**
  * Stateless clients resend the full history each turn, so the same caller,
@@ -426,12 +451,15 @@ export async function handleChatCompletions(
   let maxParallelToolCalls: number | undefined;
   let submittedToolOutputs;
   try {
-    const parsedTools = parseOpenAiFunctionTools(body.tools, body.functions);
+    const parsed = parseOpenAiFunctionTools(body.tools, body.functions);
+    const ignored = droppedToolsNote(parsed.dropped);
+    if (ignored) logToolSession(config.verbose, ignored);
     const choice = resolveToolChoice(
-      parsedTools,
+      parsed.tools,
       body.tool_choice ?? body.function_call,
       {
       parallelToolCalls: (body as any).parallel_tool_calls,
+      dropped: parsed.dropped,
       },
     );
     selectedTools = choice.tools;
@@ -613,6 +641,26 @@ export async function handleChatCompletions(
 
   const cleanMessages = sanitizeMessages(body.messages ?? []);
 
+  const fromWebChatForMedia = pathname === "/api/agent/chat";
+  let mediaBlocks: AcpPromptBlock[] | undefined;
+  let promptItems = cleanMessages;
+  if (!fromWebChatForMedia) {
+    const media = await prepareRequestMedia(cleanMessages, {
+      useAcp: config.useAcp,
+      resumesToolSession: config.useAcp && submittedToolOutputs.length > 0,
+    });
+    if (!media.ok) {
+      json(
+        res,
+        422,
+        openAiErrorBody({ status: 422, code: "unsupported_media", message: media.error }),
+      );
+      return;
+    }
+    mediaBlocks = media.blocks;
+    promptItems = media.items;
+  }
+
   const structuredToolStart =
     config.useAcp &&
     selectedTools.length > 0 &&
@@ -627,7 +675,7 @@ export async function handleChatCompletions(
       ? [{ role: "system", content: toolInstruction }]
       : []),
     ...(toolsText ? [{ role: "system", content: toolsText }] : []),
-    ...cleanMessages,
+    ...promptItems,
   ];
   const prompt = buildPromptFromMessages(messagesWithTools);
 
@@ -827,8 +875,16 @@ export async function handleChatCompletions(
     workspaceId = ws.record.id;
     workspaceName = fromWebChat ? ws.record.name : undefined;
   } catch (e) {
-    const msg = e instanceof Error ? e.message : "Invalid workspace";
-    json(res, 400, { error: { message: msg, code: "invalid_workspace" } });
+    // Anything else is the proxy's fault: the request listener answers it
+    // as a safe 500 and logs the detail.
+    if (!(e instanceof WorkspaceError)) throw e;
+    json(res, 400, {
+      error: {
+        message: e.message,
+        code: "invalid_workspace",
+        type: "invalid_request_error",
+      },
+    });
     return;
   }
 
@@ -858,6 +914,7 @@ export async function handleChatCompletions(
     cwd: workspaceDir,
   });
   if (!fit.ok) {
+    removeChatOnlyTempDir(tempDir);
     json(res, 500, {
       error: {
         message: fit.error,
@@ -873,7 +930,7 @@ export async function handleChatCompletions(
   // When the prompt is delivered via stdin (or ACP), keep it OUT of argv,
   // otherwise a long prompt still blows past the kernel ARG_MAX (spawn E2BIG
   // on Linux). fit.args appends the full prompt for the argv path only.
-  const multimodal = messagesHaveMultimodalContent(cleanMessages);
+  const multimodal = fromWebChatForMedia && messagesHaveMultimodalContent(cleanMessages);
   let acpPromptBlocks: AcpPromptBlock[] | undefined;
   if (multimodal) {
     acpPromptBlocks = buildMultimodalAcpPrompt(
@@ -883,7 +940,8 @@ export async function handleChatCompletions(
     );
   }
 
-  const usePromptDelivery = config.promptViaStdin || config.useAcp || multimodal;
+  const usePromptDelivery =
+    sendsPromptOnStdin(config, agentPrompt) || multimodal;
   const cmdArgs = usePromptDelivery ? fixedArgs : fit.args;
 
   const promptForAgent: string | AcpPromptBlock[] | undefined = usePromptDelivery
@@ -980,23 +1038,32 @@ export async function handleChatCompletions(
         await record.session.close().catch(() => undefined);
       }
       reportRequestError(configDir, Date.now() - startedAt);
-      if (!res.headersSent) {
-        json(res, 500, {
-          error: {
-            message: error instanceof Error ? error.message : String(error),
-            code: "tool_session_error",
-            type: "api_error",
-          },
-        });
-      } else if (!res.writableEnded) {
-        res.write(
-          `data: ${JSON.stringify({
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-              code: "tool_session_error",
-            },
-          })}\n\n`,
+      const failure = toolTurnFailure(error);
+      if (failure.code === PLAN_LIMIT_CODE) {
+        reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+      }
+      if (error instanceof ToolSessionError) {
+        // The client's own request: no logging.
+      } else if (error instanceof AcpChildExitError || error instanceof PlanLimitError) {
+        logTurnFailure(
+          config.sessionsLogPath,
+          method,
+          pathname,
+          remoteAddress,
+          failure,
+          error instanceof AcpChildExitError ? error.diagnostics : undefined,
         );
+      } else {
+        logTurnError(
+          { config, method, pathname, remoteAddress },
+          failure,
+          error,
+        );
+      }
+      if (!res.headersSent) {
+        json(res, failure.status, openAiErrorBody(failure));
+      } else if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(openAiErrorBody(failure))}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
       }
@@ -1128,12 +1195,81 @@ export async function handleChatCompletions(
     });
     let accumulated = "";
     let contextUsageReported = false;
+    const holdback = new PlanLimitHoldback();
+    const account = configDir ? path.basename(configDir) : "default";
+    let streamFinished = false;
+    const writeStreamFailure = (failure: AgentFailure) => {
+      if (streamFinished) return;
+      streamFinished = true;
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`data: ${JSON.stringify(openAiErrorBody(failure))}\n\n`);
+        res.write("data: [DONE]\n\n");
+      }
+    };
+    const writeStreamCompletion = () => {
+      if (streamFinished) return;
+      streamFinished = true;
+      const held = holdback.release();
+      if (held) writeContentDelta(held);
+      const normalizedAccumulated = normalizeAssistantReplyText(accumulated);
+      logTrafficResponse(
+        config.verbose,
+        config.verboseFull,
+        model ?? cursorModel,
+        normalizedAccumulated,
+        true,
+        streamResponseMeta(),
+      );
+      maybeRecordProxyChatSession(
+        config,
+        pathname,
+        ownerKey,
+        trafficMessages,
+        normalizedAccumulated,
+        displayModel ?? cursorModel,
+        mode,
+        workspaceDir,
+        configDir,
+      );
+      const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));
+      const completionTokens = Math.max(
+        1,
+        Math.round(normalizedAccumulated.length / 4),
+      );
+      recordProxyUsage(
+        config.sessionsLogPath,
+        pathname,
+        displayModel ?? cursorModel,
+        promptTokens,
+        completionTokens,
+      );
+      finishWeb({ ok: true });
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(
+          `data: ${JSON.stringify({
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model: displayModel,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            usage: {
+              prompt_tokens: promptTokens,
+              completion_tokens: completionTokens,
+              total_tokens: promptTokens + completionTokens,
+            },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+      }
+    };
+    const pushHeldText = createGuardedAssistantTextEmitter((text) => {
+      accumulated += text;
+      const shown = holdback.push(text);
+      if (shown) writeContentDelta(shown);
+    });
 
     if (config.useAcp || Array.isArray(promptForAgent)) {
-      const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
-        accumulated += text;
-        writeContentDelta(text);
-      });
+      const pushAssistantText = pushHeldText;
       runAgentStream(
         config,
         workspaceDir,
@@ -1145,6 +1281,7 @@ export async function handleChatCompletions(
         configDir,
         agentSignal,
         modelCatalogName,
+        mediaBlocks,
         writeReasoningDelta,
         (usage) => {
           contextUsageReported = true;
@@ -1167,7 +1304,30 @@ export async function handleChatCompletions(
 
           if (agentSignal.aborted) {
             /* stopped explicitly — background job already finalized */
-          } else if (code !== 0) {
+            logAccountStats(config.verbose, getAccountStats());
+            if (!res.writableEnded) res.end();
+            return;
+          }
+
+          const text = normalizeAssistantReplyText(accumulated);
+          if (hitPlanLimit({ text, failed: code !== 0, diagnostics: [stderrOut] })) {
+            reportRequestError(configDir, latencyMs);
+            reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+            logTurnFailure(
+              config.sessionsLogPath,
+              method,
+              pathname,
+              remoteAddress,
+              PLAN_LIMIT_FAILURE,
+              `account ${account}, exit ${code}`,
+            );
+            finishWeb({ ok: false, error: PLAN_LIMIT_FAILURE.message });
+            writeStreamFailure(PLAN_LIMIT_FAILURE);
+            logAccountStats(config.verbose, getAccountStats());
+            if (!res.writableEnded) res.end();
+            return;
+          }
+          if (code !== 0) {
             reportRequestError(configDir, latencyMs);
             const publicMsg = logAgentError(
               config.sessionsLogPath,
@@ -1179,29 +1339,19 @@ export async function handleChatCompletions(
               providerForConfigDir(configDir).label,
             );
             finishWeb({ ok: false, error: publicMsg });
-            if (!res.writableEnded) {
-              res.write(
-                `data: ${JSON.stringify({
-                  error: { message: publicMsg, code: "cursor_cli_error" },
-                })}\n\n`,
-              );
-              res.write("data: [DONE]\n\n");
-              logAccountStats(config.verbose, getAccountStats());
-              res.end();
-            }
+            writeStreamFailure(agentExitFailure(publicMsg));
+            logAccountStats(config.verbose, getAccountStats());
+            if (!res.writableEnded) res.end();
             return;
-          } else {
-            reportRequestSuccess(configDir, latencyMs);
           }
+          reportRequestSuccess(configDir, latencyMs);
           logAccountStats(config.verbose, getAccountStats());
-          const normalizedAccumulated =
-            normalizeAssistantReplyText(accumulated);
           if (webThreadId && !contextUsageReported) {
             const history = webSyncMessages.map((m) => ({
               content: typeof m.content === "string" ? m.content : "",
             }));
-            if (normalizedAccumulated) {
-              history.push({ content: normalizedAccumulated });
+            if (text) {
+              history.push({ content: text });
             }
             const estimated = estimateContextWindowUsageFromMessages(
               history,
@@ -1219,144 +1369,39 @@ export async function handleChatCompletions(
               }
             }
           }
-          finishWeb({ ok: true });
-          logTrafficResponse(
-            config.verbose,
-            config.verboseFull,
-            model ?? cursorModel,
-            normalizedAccumulated,
-            true,
-            streamResponseMeta(),
-          );
-          maybeRecordProxyChatSession(
-            config,
-            pathname,
-            ownerKey,
-            trafficMessages,
-            normalizedAccumulated,
-            displayModel ?? cursorModel,
-            mode,
-            workspaceDir,
-            configDir,
-          );
-          const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));
-          const completionTokens = Math.max(
-            1,
-            Math.round(normalizedAccumulated.length / 4),
-          );
-          recordProxyUsage(
-            config.sessionsLogPath,
-            pathname,
-            displayModel ?? cursorModel,
-            promptTokens,
-            completionTokens,
-          );
-          res.write(
-            `data: ${JSON.stringify({
-              id,
-              object: "chat.completion.chunk",
-              created,
-              model: displayModel,
-              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              usage: {
-                prompt_tokens: promptTokens,
-                completion_tokens: completionTokens,
-                total_tokens: promptTokens + completionTokens,
-              },
-            })}\n\n`,
-          );
-          res.write("data: [DONE]\n\n");
-          res.end();
+          writeStreamCompletion();
+          if (!res.writableEnded) res.end();
         })
         .catch((err) => {
           stopKeepalive();
           reportRequestEnd(configDir);
           if (!agentSignal.aborted) {
             reportRequestError(configDir, Date.now() - streamStart);
-            finishWeb({
-              ok: false,
-              error: "The Cursor agent stream failed. See server logs for details.",
-            });
-            if (!res.writableEnded) {
-              res.write(
-                `data: ${JSON.stringify({
-                  error: {
-                    message:
-                      "The Cursor agent stream failed. See server logs for details.",
-                    code: "cursor_cli_error",
-                  },
-                })}\n\n`,
-              );
-              res.write("data: [DONE]\n\n");
-            }
+            logTurnError(
+              { config, method, pathname, remoteAddress },
+              AGENT_START_FAILURE,
+              err,
+            );
+            finishWeb({ ok: false, error: AGENT_START_FAILURE.message });
+            writeStreamFailure(AGENT_START_FAILURE);
           }
-          console.error(
-            `[${new Date().toISOString()}] Agent stream error:`,
-            err,
-          );
+          logAccountStats(config.verbose, getAccountStats());
           if (!res.writableEnded) res.end();
         });
       return;
     }
 
-    const pushAssistantText = createGuardedAssistantTextEmitter((text) => {
-      accumulated += text;
-      writeContentDelta(text);
-    });
+    const pushAssistantText = pushHeldText;
     const parseLine = createStreamParser(
       pushAssistantText,
       () => {
-        const normalizedAccumulated =
-          normalizeAssistantReplyText(accumulated);
-        logTrafficResponse(
-          config.verbose,
-          config.verboseFull,
-          model ?? cursorModel,
-          normalizedAccumulated,
-          true,
-          streamResponseMeta(),
-        );
-        maybeRecordProxyChatSession(
-          config,
-          pathname,
-          ownerKey,
-          trafficMessages,
-          normalizedAccumulated,
-          displayModel ?? cursorModel,
-          mode,
-          workspaceDir,
-          configDir,
-        );
-        const promptTokens = Math.max(1, Math.round(agentPrompt.length / 4));
-        const completionTokens = Math.max(
-          1,
-          Math.round(normalizedAccumulated.length / 4),
-        );
-        recordProxyUsage(
-          config.sessionsLogPath,
-          pathname,
-          displayModel ?? cursorModel,
-          promptTokens,
-          completionTokens,
-        );
-        finishWeb({ ok: true });
-        if (!res.writableEnded) {
-          res.write(
-            `data: ${JSON.stringify({
-              id,
-              object: "chat.completion.chunk",
-              created,
-              model: displayModel,
-              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-              usage: {
-                prompt_tokens: promptTokens,
-                completion_tokens: completionTokens,
-                total_tokens: promptTokens + completionTokens,
-              },
-            })}\n\n`,
-          );
-          res.write("data: [DONE]\n\n");
+        // The CLI's result line: the answer is done. The plan-limit reply is
+        // held back until this line rules it in or out.
+        if (holdback.heldReply) {
+          writeStreamFailure(PLAN_LIMIT_FAILURE);
+          return;
         }
+        writeStreamCompletion();
       },
     );
 
@@ -1371,6 +1416,7 @@ export async function handleChatCompletions(
       configDir,
       agentSignal,
       modelCatalogName,
+      mediaBlocks,
     )
       .then(({ code, stderr: stderrOut }) => {
         stopKeepalive();
@@ -1383,7 +1429,30 @@ export async function handleChatCompletions(
 
         if (agentSignal.aborted) {
           /* stopped explicitly */
-        } else if (code !== 0) {
+          logAccountStats(config.verbose, getAccountStats());
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        const text = normalizeAssistantReplyText(accumulated);
+        if (hitPlanLimit({ text, failed: code !== 0, diagnostics: [stderrOut] })) {
+          reportRequestError(configDir, latencyMs);
+          reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+          logTurnFailure(
+            config.sessionsLogPath,
+            method,
+            pathname,
+            remoteAddress,
+            PLAN_LIMIT_FAILURE,
+            `account ${account}, exit ${code}`,
+          );
+          finishWeb({ ok: false, error: PLAN_LIMIT_FAILURE.message });
+          writeStreamFailure(PLAN_LIMIT_FAILURE);
+          logAccountStats(config.verbose, getAccountStats());
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (code !== 0) {
           reportRequestError(configDir, latencyMs);
           const publicMsg = logAgentError(
             config.sessionsLogPath,
@@ -1395,10 +1464,14 @@ export async function handleChatCompletions(
             providerForConfigDir(configDir).label,
           );
           finishWeb({ ok: false, error: publicMsg });
-        } else {
-          reportRequestSuccess(configDir, latencyMs);
+          writeStreamFailure(agentExitFailure(publicMsg));
+          logAccountStats(config.verbose, getAccountStats());
+          if (!res.writableEnded) res.end();
+          return;
         }
+        reportRequestSuccess(configDir, latencyMs);
         logAccountStats(config.verbose, getAccountStats());
+        writeStreamCompletion();
         if (!res.writableEnded) res.end();
       })
       .catch((err) => {
@@ -1406,15 +1479,15 @@ export async function handleChatCompletions(
         reportRequestEnd(configDir);
         if (!agentSignal.aborted) {
           reportRequestError(configDir, Date.now() - streamStart);
-          finishWeb({
-            ok: false,
-            error: "The Cursor agent stream failed. See server logs for details.",
-          });
+          logTurnError(
+            { config, method, pathname, remoteAddress },
+            AGENT_START_FAILURE,
+            err,
+          );
+          finishWeb({ ok: false, error: AGENT_START_FAILURE.message });
+          writeStreamFailure(AGENT_START_FAILURE);
         }
-        console.error(
-          `[${new Date().toISOString()}] Agent stream error:`,
-          err,
-        );
+        logAccountStats(config.verbose, getAccountStats());
         if (!res.writableEnded) res.end();
       });
     return;
@@ -1434,8 +1507,10 @@ export async function handleChatCompletions(
     return;
   }
   const syncStart = Date.now();
+  const account = configDir ? path.basename(configDir) : "default";
 
   let out;
+  let startError: unknown;
   try {
     out = await runAgentSync(
       config,
@@ -1447,17 +1522,54 @@ export async function handleChatCompletions(
       configDir,
       abortController.signal,
       modelCatalogName,
+      mediaBlocks,
     );
+  } catch (error) {
+    startError = error;
   } finally {
     reportRequestEnd(configDir);
   }
   const syncLatency = Date.now() - syncStart;
 
-  if (out.stderr && isRateLimited(out.stderr)) {
+  if (startError) {
+    reportRequestError(configDir, syncLatency);
+    logTurnError(
+      { config, method, pathname, remoteAddress },
+      AGENT_START_FAILURE,
+      startError,
+    );
+    logAccountStats(config.verbose, getAccountStats());
+    json(res, AGENT_START_FAILURE.status, openAiErrorBody(AGENT_START_FAILURE));
+    return;
+  }
+  const result = out!;
+
+  if (result.stderr && isRateLimited(result.stderr)) {
     reportRateLimit(configDir, 60000);
   }
 
-  if (out.code !== 0) {
+  const content = normalizeAssistantReplyText(result.stdout.trim());
+  if (hitPlanLimit({
+    text: content,
+    failed: result.code !== 0,
+    diagnostics: [result.stderr, result.error],
+  })) {
+    reportRequestError(configDir, syncLatency);
+    reportRateLimit(configDir, PLAN_LIMIT_PENALTY_MS);
+    logTurnFailure(
+      config.sessionsLogPath,
+      method,
+      pathname,
+      remoteAddress,
+      PLAN_LIMIT_FAILURE,
+      `account ${account}, exit ${result.code}`,
+    );
+    logAccountStats(config.verbose, getAccountStats());
+    json(res, PLAN_LIMIT_FAILURE.status, openAiErrorBody(PLAN_LIMIT_FAILURE));
+    return;
+  }
+
+  if (result.code !== 0) {
     reportRequestError(configDir, syncLatency);
     logAccountStats(config.verbose, getAccountStats());
     const errMsg = logAgentError(
@@ -1465,18 +1577,15 @@ export async function handleChatCompletions(
       method,
       pathname,
       remoteAddress,
-      out.code,
-      out.stderr,
+      result.code,
+      result.stderr,
       providerForConfigDir(configDir).label,
     );
-    json(res, 500, {
-      error: { message: errMsg, code: "cursor_cli_error" },
-    });
+    json(res, 500, openAiErrorBody(agentExitFailure(errMsg)));
     return;
   }
 
   reportRequestSuccess(configDir, syncLatency);
-  const content = normalizeAssistantReplyText(out.stdout.trim());
   logTrafficResponse(config.verbose, config.verboseFull, model ?? cursorModel, content, false);
   maybeRecordProxyChatSession(
     config,

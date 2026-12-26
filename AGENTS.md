@@ -13,7 +13,7 @@ Human install and env tables: [README.md](./README.md). CAI operations: [docs/CA
 | Repository name | `cursor-agent-bridge` |
 | npm package | `cursor-agent-bridge` (see `package.json`; upstream publishes `cursor-api-proxy`) |
 | CLI binary | **`cursor-api-proxy`** — keep for SDK/docs compatibility with upstream |
-| Upstream | [anyrobert/cursor-api-proxy](https://github.com/anyrobert/cursor-api-proxy) @ **1.7.0** baseline |
+| Upstream | [anyrobert/cursor-api-proxy](https://github.com/anyrobert/cursor-api-proxy) @ **1.8.0** baseline |
 | License | MIT — root `LICENSE` |
 
 Positioning: **OpenAI-compatible HTTP bridge to Cursor CLI agent mode** — dashboard, web chat, plugins, CDSW inbound auth, CAI bootstrap — not a replacement for the Cursor IDE.

@@ -440,6 +440,7 @@ describe("ACP tool session errors", () => {
     const unsupported = await post(base, "/v1/chat/completions", {
       model: "gpt-4",
       messages: [{ role: "user", content: "Search" }],
+      tool_choice: "required",
       tools: [{ type: "web_search" }],
     });
     expect(unsupported.status).toBe(400);
@@ -457,7 +458,7 @@ describe("ACP tool session errors", () => {
         },
       ],
     });
-    expect(noStore.status).toBe(400);
-    expect(JSON.parse(noStore.text).error.code).toBe("invalid_store");
+    expect(noStore.status).toBe(200);
+    expect(JSON.parse(noStore.text).store).toBe(false);
   });
 });

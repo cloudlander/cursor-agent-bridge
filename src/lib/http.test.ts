@@ -51,10 +51,18 @@ describe("extractBearerToken", () => {
 });
 
 describe("extractBridgeApiKey", () => {
-  it("prefers x-api-key for Anthropic / Claude Code clients", () => {
+  it("prefers the Bearer token when both headers are sent", () => {
     const req = mockRequest({
+      authorization: "Bearer sk-bearer",
       "x-api-key": "sk-ant-test",
-      authorization: "Bearer other",
+    });
+    expect(extractBridgeApiKey(req)).toBe("sk-bearer");
+  });
+
+  it("falls back to x-api-key when Authorization is not Bearer", () => {
+    const req = mockRequest({
+      authorization: "Basic dXNlcjpwYXNz",
+      "x-api-key": "sk-ant-test",
     });
     expect(extractBridgeApiKey(req)).toBe("sk-ant-test");
   });

@@ -2,7 +2,6 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { applyAccountCliAuthEnv } from "./account-cli-auth.js";
 import { resolveAgentCommand } from "./env.js";
 import { DETACH_CHILDREN, killProcessTree } from "./process-tree-kill.js";
-import { runMaxModePreflight } from "./max-mode-preflight.js";
 
 export type RunResult = {
   code: number;
@@ -13,8 +12,6 @@ export type RunResult = {
 export type RunOptions = {
   cwd?: string;
   timeoutMs?: number;
-  /** Enable Cursor Max Mode (preflight writes maxMode to cli-config.json). */
-  maxMode?: boolean;
   /** When set, pass this string to the child process stdin and close it (avoids long prompt in argv on Windows). */
   stdinContent?: string;
   /** Env overrides for the child (e.g. HOME, CURSOR_CONFIG_DIR to isolate from global rules). */
@@ -60,17 +57,12 @@ function spawnChild(
   args: string[],
   opts?: {
     cwd?: string;
-    maxMode?: boolean;
     stdinContent?: string;
     envOverrides?: Record<string, string>;
     configDir?: string;
   },
 ) {
   const resolved = resolveAgentCommand(cmd, args);
-
-  if (opts?.maxMode) {
-    runMaxModePreflight(resolved.agentScriptPath, opts?.configDir);
-  }
 
   const env = { ...resolved.env };
   if (opts?.configDir) {
@@ -114,7 +106,6 @@ export function runStreaming(
   return new Promise((resolve, reject) => {
     const child = spawnChild(cmd, args, {
       cwd: opts.cwd,
-      maxMode: opts.maxMode,
       stdinContent: opts.stdinContent,
       envOverrides: opts.envOverrides,
       configDir: opts.configDir,
@@ -194,7 +185,6 @@ export function run(
   return new Promise((resolve, reject) => {
     const child = spawnChild(cmd, args, {
       cwd: opts.cwd,
-      maxMode: opts.maxMode,
       stdinContent: opts.stdinContent,
       envOverrides: opts.envOverrides,
       configDir: opts.configDir,

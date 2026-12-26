@@ -166,8 +166,9 @@ export async function handleModels(
   try {
     models = await getCachedCursorModels(config, modelCacheRef, catalogDir);
   } catch (err) {
-    // A Claude-only deployment has no usable Cursor catalog; still list `claude/<id>`.
-    if (!includeClaude) throw err;
+    // A Claude-only deployment has no usable Cursor catalog; still list
+    // `claude/<id>` — but only when there is something to degrade to.
+    if (!includeClaude || listAccountConfigDirs("claude").length === 0) throw err;
     models = [];
   }
   if (provider.id === "claude") {
