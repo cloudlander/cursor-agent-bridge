@@ -15,6 +15,8 @@ export type PluginContents = {
   variables: string[];
   /** Settings declared by `userConfig` in plugin.json (key = env var name). */
   configFields: ConfigField[];
+  /** Bridge user apps owned by the plugin (`apps` in plugin.json); removed on uninstall. */
+  ownedApps: string[];
 };
 
 export type ConfigField = {
@@ -208,6 +210,15 @@ function parseUserConfig(raw: unknown): ConfigField[] {
   return out;
 }
 
+function parseOwnedApps(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const names = raw
+    .map((v) => (typeof v === "string" ? v : (v as { name?: unknown } | null)?.name))
+    .filter((n): n is string => typeof n === "string" && n.trim() !== "")
+    .map((n) => n.trim());
+  return [...new Set(names)];
+}
+
 export function analyzePlugin(root: string): PluginContents {
   const manifestFile = findManifestFile(root, "plugin.json");
   const manifest = manifestFile ? (readJsonFile(manifestFile) ?? {}) : {};
@@ -244,5 +255,6 @@ export function analyzePlugin(root: string): PluginContents {
     hasHooks: isFile(path.join(root, "hooks", "hooks.json")) || isFile(path.join(root, "hooks.json")),
     variables: [...collectVariables(mcpServers)].sort(),
     configFields: parseUserConfig(manifest.userConfig),
+    ownedApps: parseOwnedApps(manifest.apps),
   };
 }
