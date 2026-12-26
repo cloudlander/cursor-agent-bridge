@@ -627,7 +627,7 @@ async function openConfig(id) {
   currentConfigPayload = detail.plugin.config;
   $("config-title").textContent = `Configure — ${id}`;
   const vars = detail.variables || [];
-  const servers = detail.mcpServerNames || [];
+  const servers = detail.mcpServers || [];
   const fields = detail.fields || [];
   const fieldNames = new Set(fields.map((f) => f.name));
   const savedEnv = detail.plugin.config.env || {};
@@ -652,7 +652,15 @@ async function openConfig(id) {
     <div id="hdr-rows">${hdrRows || envRow("headers", "", "")}</div>
     <button type="button" class="btn small" id="add-hdr">+ header</button>
     <h4 style="margin-top:16px;">MCP servers</h4>
-    <p class="muted-text mono">${servers.map(esc).join(", ") || "none"}</p>
+    ${
+      servers.length
+        ? `<ul class="mcp-server-list">${servers
+            .map(
+              (s) => `<li><span class="mono">${esc(s.name)}</span> <span class="badge ${s.transport === "stdio" ? "blue" : "muted"}">${esc(s.transport)}</span></li>`,
+            )
+            .join("")}</ul>`
+        : `<p class="muted-text mono">none</p>`
+    }
     <p class="muted-text" style="font-size:11px;">Per-server overrides (JSON, merged on save):</p>
     <textarea id="servers-json" class="mono" rows="8" style="width:100%; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text); padding: 8px;">${esc(JSON.stringify(detail.plugin.config.servers || {}, null, 2))}</textarea>
     <div style="margin-top: 12px;">
@@ -672,7 +680,7 @@ async function openConfig(id) {
   }
   $("add-env").onclick = () => $("env-rows").insertAdjacentHTML("beforeend", envRow("env", "", ""));
   $("add-hdr").onclick = () => $("hdr-rows").insertAdjacentHTML("beforeend", envRow("headers", "", ""));
-  $("mcp-login-btn").onclick = () => mcpLogin(id, servers[0]);
+  $("mcp-login-btn").onclick = () => mcpLogin(id, servers[0]?.name, servers[0]?.transport);
   $("config-dialog").showModal();
 }
 
@@ -1177,12 +1185,14 @@ async function catalogMcpLogin(marketplaceId, name) {
   }
 }
 
-async function mcpLogin(id, server) {
+async function mcpLogin(id, server, transport) {
   if (!server) {
     alert("No MCP server in this plugin");
     return;
   }
-  const target = await pickOAuthTarget();
+  // stdio servers sign in through the plugin's own flow (or the CLI directly),
+  // so skip the account picker and go straight to the OAuth window.
+  const target = transport === "stdio" ? {} : await pickOAuthTarget();
   if (!target) return;
   try {
     oauthWatchPluginId = id;
