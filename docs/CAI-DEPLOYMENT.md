@@ -97,7 +97,7 @@ Then open `https://model-gateway.${CDSW_DOMAIN}/aigc-course/` (or loopback on th
 
 ## Upstream auto-sync (optional)
 
-Set `CURSOR_BRIDGE_UPSTREAM_SYNC=true` on the application only when this deployment is a **git clone with push credentials** and you want weekly merges from [cursor-api-proxy](https://github.com/anyrobert/cursor-api-proxy). The proxy runs `git` and `npm test` on the engine (uses `rsync` when installed, else a Node mirror); successful server-side updates show a dashboard/chat banner and recommend **restart** (redeploy/restart the CAI application). Default is **off** so production apps do not mutate their own checkout.
+Set `CURSOR_BRIDGE_UPSTREAM_SYNC=true` on the application to get a weekly version check against [cursor-api-proxy](https://github.com/anyrobert/cursor-api-proxy). The proxy only runs `git ls-remote` — it never clones, syncs, commits or pushes. The banner shows a **Run check** button and last-check status whenever the feature is enabled, so you can trigger an immediate check without waiting for the scheduler. When upstream is newer than this checkout, the dashboard/chat banner prompts you to use the built-in **`upstream-sync`** skill (shipped in `skills/upstream-sync/` and deployed to the Cursor/Claude skills dirs at startup) to do the sync and merge; the skill is a manual process — run it from Chat or the CLI, then merge the PR. The skill is the only place the sync happens. Default is **off** so production apps stay read-only.
 
 ## Failure modes (quick diagnosis)
 

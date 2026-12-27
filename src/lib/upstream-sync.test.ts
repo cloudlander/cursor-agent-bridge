@@ -1,19 +1,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { BridgeConfig } from "./config.js";
 import {
-  changedPathsNeedRestart,
+  checkUpstreamVersion,
   compareSemver,
   loadUpstreamSyncOptions,
-  mirrorDirectoryFromUpstream,
   parseSemver,
   pickLatestSemverTag,
   readUpstreamSyncState,
   stateFilePath,
-  upstreamSyncPathExcluded,
   writeUpstreamSyncState,
 } from "./upstream-sync.js";
 
@@ -22,6 +20,35 @@ function minimalConfig(sessionsLogPath: string): BridgeConfig {
     sessionsLogPath,
   } as BridgeConfig;
 }
+
+let tmpRoot: string;
+let repoRoot: string;
+let savedEnv: NodeJS.ProcessEnv;
+
+function makeConfig(): BridgeConfig {
+  return minimalConfig(path.join(tmpRoot, "sessions.log"));
+}
+
+function fakeFetch(tags: string[]): (repoUrl: string) => Promise<string | undefined> {
+  return async () => pickLatestSemverTag(tags);
+}
+
+beforeEach(() => {
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "upstream-sync-"));
+  repoRoot = path.join(tmpRoot, "repo");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(repoRoot, "package.json"),
+    JSON.stringify({ name: "cursor-agent-bridge", version: "1.8.0" }),
+  );
+  savedEnv = { ...process.env };
+  process.env.CURSOR_API_PROXY_ROOT = repoRoot;
+});
+
+afterEach(() => {
+  process.env = savedEnv;
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
 
 describe("upstream-sync semver", () => {
   it("parses and compares semver tags", () => {
@@ -32,76 +59,44 @@ describe("upstream-sync semver", () => {
   });
 });
 
-describe("upstream-sync restart detection", () => {
-  it("flags src and package.json changes", () => {
-    expect(changedPathsNeedRestart(["package.json"])).toBe(true);
-    expect(changedPathsNeedRestart(["src/lib/foo.ts"])).toBe(true);
-    expect(changedPathsNeedRestart(["docs/WIKI.md"])).toBe(false);
-  });
-});
-
 describe("upstream-sync options", () => {
-  it("defaults push to enabled when sync is on", () => {
-    const opts = loadUpstreamSyncOptions({
+  it("is disabled by default and reads interval/first-delay", () => {
+    const opts = loadUpstreamSyncOptions({});
+    expect(opts.enabled).toBe(false);
+    expect(opts.intervalMs).toBe(7 * 24 * 60 * 60 * 1000);
+    expect(opts.firstRunDelayMs).toBe(120_000);
+
+    const on = loadUpstreamSyncOptions({
       CURSOR_BRIDGE_UPSTREAM_SYNC: "true",
+      CURSOR_BRIDGE_UPSTREAM_SYNC_INTERVAL_MS: "60000",
+      CURSOR_BRIDGE_UPSTREAM_SYNC_FIRST_DELAY_MS: "1000",
     });
-    expect(opts.enabled).toBe(true);
-    expect(opts.pushEnabled).toBe(true);
+    expect(on.enabled).toBe(true);
+    expect(on.intervalMs).toBe(60_000);
+    expect(on.firstRunDelayMs).toBe(1_000);
   });
 
-  it("honors push disable", () => {
-    const opts = loadUpstreamSyncOptions({
-      CURSOR_BRIDGE_UPSTREAM_SYNC: "true",
-      CURSOR_BRIDGE_UPSTREAM_SYNC_PUSH: "false",
-    });
-    expect(opts.pushEnabled).toBe(false);
-  });
-});
-
-describe("upstream-sync mirror (no rsync)", () => {
-  it("excludes bridge-only path segments like rsync", () => {
-    expect(upstreamSyncPathExcluded("lib/chat-api.ts")).toBe(true);
-    expect(upstreamSyncPathExcluded("lib/plugins/foo.ts")).toBe(true);
-    expect(upstreamSyncPathExcluded("lib/handlers/foo.ts")).toBe(false);
-  });
-
-  it("copies upstream files, deletes extras, keeps excluded dest files", () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "upstream-mirror-"));
-    const src = path.join(base, "src-up");
-    const dest = path.join(base, "src-dst");
-    fs.mkdirSync(path.join(src, "lib"), { recursive: true });
-    fs.mkdirSync(path.join(dest, "lib"), { recursive: true });
-    fs.writeFileSync(path.join(src, "lib", "new.ts"), "upstream");
-    fs.writeFileSync(path.join(dest, "lib", "stale.ts"), "remove-me");
-    fs.writeFileSync(path.join(dest, "lib", "chat-api.ts"), "bridge");
-
-    mirrorDirectoryFromUpstream(src, dest);
-
-    expect(fs.readFileSync(path.join(dest, "lib", "new.ts"), "utf8")).toBe(
-      "upstream",
-    );
-    expect(fs.existsSync(path.join(dest, "lib", "stale.ts"))).toBe(false);
-    expect(fs.readFileSync(path.join(dest, "lib", "chat-api.ts"), "utf8")).toBe(
-      "bridge",
-    );
+  it("defaults the upstream repo and honors an override", () => {
+    expect(loadUpstreamSyncOptions({}).upstreamRepo).toContain("cursor-api-proxy");
+    expect(
+      loadUpstreamSyncOptions({ CURSOR_BRIDGE_UPSTREAM_SYNC_REPO: "https://x/y.git" }).upstreamRepo,
+    ).toBe("https://x/y.git");
   });
 });
 
 describe("upstream-sync state file", () => {
   it("persists banner and dismiss flag", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "upstream-sync-state-"));
-    const logPath = path.join(dir, "sessions.log");
-    const config = minimalConfig(logPath);
-    expect(stateFilePath(config)).toBe(path.join(dir, "upstream-sync.json"));
+    const config = makeConfig();
+    expect(stateFilePath(config)).toBe(path.join(tmpRoot, "upstream-sync.json"));
 
     writeUpstreamSyncState(config, {
       enabled: true,
-      lastOutcome: "success",
+      lastOutcome: "update-available",
       banner: {
         id: "b1",
-        kind: "success",
+        kind: "info",
         title: "Updated",
-        needsRestart: true,
+        upstreamTag: "v1.9.0",
         dismissed: false,
         createdAt: new Date().toISOString(),
       },
@@ -109,12 +104,132 @@ describe("upstream-sync state file", () => {
 
     const loaded = readUpstreamSyncState(config);
     expect(loaded.banner?.title).toBe("Updated");
-    expect(loaded.banner?.needsRestart).toBe(true);
+    expect(loaded.banner?.upstreamTag).toBe("v1.9.0");
 
     writeUpstreamSyncState(config, {
       ...loaded,
       banner: { ...loaded.banner!, dismissed: true },
     });
     expect(readUpstreamSyncState(config).banner?.dismissed).toBe(true);
+  });
+});
+
+describe("upstream-sync check", () => {
+  it("reports disabled without writing state", async () => {
+    const result = await checkUpstreamVersion(makeConfig(), {
+      enabled: false,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    }, fakeFetch(["v1.9.0"]));
+    expect(result.outcome).toBe("disabled");
+    expect(readUpstreamSyncState(makeConfig()).lastOutcome).toBeUndefined();
+  });
+
+  it("prompts for the skill when upstream is newer", async () => {
+    const config = makeConfig();
+    const result = await checkUpstreamVersion(config, {
+      enabled: true,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    }, fakeFetch(["v1.8.0", "v1.9.0"]));
+
+    expect(result.outcome).toBe("update-available");
+    expect(result.upstreamTag).toBe("v1.9.0");
+    expect(result.localVersion).toBe("1.8.0");
+
+    const state = readUpstreamSyncState(config);
+    expect(state.needsSync).toBe(true);
+    expect(state.banner?.kind).toBe("info");
+    expect(state.banner?.upstreamTag).toBe("v1.9.0");
+    expect(state.banner?.href).toBe("/chat");
+    expect(state.banner?.actionLabel).toBeTruthy();
+    expect(state.banner?.dismissed).toBe(false);
+  });
+
+  it("does not create a banner when already up to date", async () => {
+    const config = makeConfig();
+    const result = await checkUpstreamVersion(config, {
+      enabled: true,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    }, fakeFetch(["v1.8.0"]));
+
+    expect(result.outcome).toBe("up-to-date");
+    const state = readUpstreamSyncState(config);
+    expect(state.needsSync).toBe(false);
+    expect(state.banner).toBeUndefined();
+  });
+
+  it("keeps the same banner across checks for the same tag (no re-toast)", async () => {
+    const config = makeConfig();
+    const opts = {
+      enabled: true,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    };
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0"]));
+    const firstId = readUpstreamSyncState(config).banner?.id;
+    expect(firstId).toBeTruthy();
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0"]));
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0"]));
+    // banner id is stable across checks for the same tag (no re-toast, no churn)
+    expect(readUpstreamSyncState(config).banner?.id).toBe(firstId);
+  });
+
+  it("keeps a dismissed banner dismissed for the same tag", async () => {
+    const config = makeConfig();
+    const opts = {
+      enabled: true,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    };
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0"]));
+    const state = readUpstreamSyncState(config);
+    writeUpstreamSyncState(config, {
+      ...state,
+      banner: { ...state.banner!, dismissed: true },
+    });
+
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0"]));
+    const after = readUpstreamSyncState(config);
+    expect(after.banner?.dismissed).toBe(true);
+  });
+
+  it("replaces a dismissed banner when the upstream tag moves on", async () => {
+    const config = makeConfig();
+    const opts = {
+      enabled: true,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    };
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0"]));
+    const state = readUpstreamSyncState(config);
+    writeUpstreamSyncState(config, {
+      ...state,
+      banner: { ...state.banner!, dismissed: true },
+    });
+
+    await checkUpstreamVersion(config, opts, fakeFetch(["v1.9.0", "v1.10.0"]));
+    const after = readUpstreamSyncState(config);
+    expect(after.banner?.dismissed).toBe(false);
+    expect(after.banner?.upstreamTag).toBe("v1.10.0");
+  });
+
+  it("reports failure when tag discovery fails", async () => {
+    const config = makeConfig();
+    const result = await checkUpstreamVersion(config, {
+      enabled: true,
+      intervalMs: 60_000,
+      firstRunDelayMs: 1_000,
+      upstreamRepo: "https://example.com/x.git",
+    }, async () => { throw new Error("network down"); });
+    expect(result.outcome).toBe("failure");
+    expect(result.message).toContain("network down");
   });
 });
