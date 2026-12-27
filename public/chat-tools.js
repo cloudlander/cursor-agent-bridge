@@ -332,7 +332,7 @@
     );
   }
 
-  const SKILL_SOURCE_TEXT = { user: 'custom', plugin: 'plugin', cursor: 'Cursor', external: 'installed' };
+  const SKILL_SOURCE_TEXT = { user: 'custom', plugin: 'plugin', cursor: 'Cursor', external: 'installed', builtin: 'built-in' };
 
   function skillRow(s) {
     return h(

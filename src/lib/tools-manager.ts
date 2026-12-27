@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { runClaudeMcpList, stripTerminalEscapes } from "./claude-mcp.js";
+import { BUILTIN_SKILL_OWNER } from "./builtin-skills.js";
 import type { BridgeConfig } from "./config.js";
 import { mcpServersForAcp } from "./mcp-acp-bridge.js";
 import type { AgentProviderId } from "./providers/types.js";
@@ -43,7 +44,7 @@ export type McpToolInfo = {
 export type SkillInfo = {
   name: string;
   description: string;
-  source: "user" | "plugin" | "cursor" | "external";
+  source: "user" | "plugin" | "cursor" | "external" | "builtin";
   editable: boolean;
 };
 
@@ -720,6 +721,7 @@ function classifySkill(dir: string, root: SkillInfo["source"]): Pick<SkillInfo, 
   if (root === "cursor") return { source: "cursor", editable: false };
   const owner = readOwner(dir);
   if (owner === USER_SKILL_OWNER) return { source: "user", editable: true };
+  if (owner === BUILTIN_SKILL_OWNER) return { source: "builtin", editable: false };
   if (owner) return { source: "plugin", editable: false };
   return { source: "external", editable: false };
 }

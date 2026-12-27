@@ -22,6 +22,7 @@ import {
   stopDynamicAppSupervisor,
 } from "./dynamic-app-supervisor.js";
 import { startUpstreamSyncScheduler } from "./upstream-sync.js";
+import { deployBuiltinSkills } from "./builtin-skills.js";
 import { startPluginsUiBackgroundInit } from "./plugins/manager.js";
 import { startToolsMonitor } from "./tools-manager.js";
 import { attachTerminalWebSocket } from "./terminal-ws.js";
@@ -327,6 +328,16 @@ async function startSingleServer(opts: BridgeServerOptions): Promise<BridgeHttpS
             })
             .finally(() => startDynamicAppSupervisor(appsDirOf(config)));
           startUpstreamSyncScheduler(config);
+          try {
+            const deployed = deployBuiltinSkills(config);
+            if (deployed.length) {
+              console.log(`[builtin-skills] deployed: ${deployed.join(", ")}`);
+            }
+          } catch (err) {
+            console.warn(
+              `[builtin-skills] deploy failed: ${err instanceof Error ? err.message : err}`,
+            );
+          }
           startPluginsUiBackgroundInit(config);
           startToolsMonitor(config);
         }

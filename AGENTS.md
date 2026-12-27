@@ -207,24 +207,10 @@ JSON dynamic deploy requires the listener to answer `GET /__bridge/catalog-prove
 
 ### Syncing from upstream (maintainers)
 
-```bash
-UPSTREAM=/tmp/cursor-api-proxy
-git clone --depth 1 https://github.com/anyrobert/cursor-api-proxy.git "$UPSTREAM"
-DEST=/path/to/cursor-agent-bridge
+The sync is done by the built-in **`upstream-sync`** skill (`skills/upstream-sync/SKILL.md`) — never by the bridge itself. `CURSOR_BRIDGE_UPSTREAM_SYNC=true` only makes the bridge periodically check the upstream tag and, when one is newer, prompt the dashboard/chat banner to use the skill. Do not run the old `rsync --delete` procedure: it deleted bridge-only files.
 
-for d in src public docs examples; do
-  rsync -a --delete \
-    --exclude 'plugins' \
-    --exclude 'chat-api.ts' --exclude 'chat-store.ts' \
-    --exclude 'bridge-api-auth.ts' --exclude 'agent-login.ts' \
-    "$UPSTREAM/$d/" "$DEST/$d/"
-done
-
-# Restore bridge-only files from git, resolve conflicts, then:
-npm install && npm run build && npm test
-```
-
-Open a PR titled e.g. `chore: sync cursor-api-proxy @ v1.x.x` with a file-level summary and bridge-only restorations listed.
+1. Let the banner prompt (or check `/api/upstream-sync` for `upstreamTag`/`needsSync`).
+2. Follow the `upstream-sync` skill: clean tree → branch `chore/upstream-sync-<tag>` → clone upstream at the tag → `rsync -a` (no `--delete`) → derive bridge-only files from the clone → re-apply bridge hunks → `npm install && npm run typecheck && npm test && npm run build` → commit only sync files → open a PR titled `chore: sync cursor-api-proxy @ v1.x.x` (Summary + Test plan; call out bridge-only vs upstream-aligned changes).
 
 ---
 
