@@ -886,6 +886,7 @@ export function enrichWebThreadContextUsage(thread: WebChatThread): WebChatThrea
   const estimate = estimateContextWindowUsageFromMessages(
     thread.messages,
     thread.model,
+    thread.contextWindowUsage?.size,
   );
   if (!estimate) return thread;
   return { ...thread, contextWindowUsage: estimate };
@@ -916,6 +917,7 @@ export async function getChatSession(
   const estimate = estimateContextWindowUsageFromMessages(
     hit.messages,
     hit.model,
+    hit.contextWindowUsage?.size,
   );
   if (!estimate) return hit;
   return { ...hit, contextWindowUsage: hit.contextWindowUsage ?? estimate };
@@ -1006,6 +1008,20 @@ export async function updateWebThreadAssistantProgress(
     if (update.error !== undefined) msg.error = update.error;
     thread.updatedAt = Date.now();
   });
+}
+
+export async function getWebThreadContextUsage(
+  config: BridgeConfig,
+  threadId: string,
+  workspaceId?: string,
+): Promise<ContextWindowUsage | undefined> {
+  await ensureMigrated(config);
+  const id =
+    workspaceId && isWorkspaceId(workspaceId)
+      ? workspaceId
+      : findWorkspaceIdForThreadSync(config, threadId) ?? DEFAULT_WORKSPACE_ID;
+  const store = readWorkspaceStoreSync(workspaceChatStorePath(config, id));
+  return findWebThread(store, threadId)?.contextWindowUsage;
 }
 
 export async function updateWebThreadContextUsage(
@@ -1127,7 +1143,16 @@ export function mergeWebThreadPair(
       other = b;
     }
   }
-  return withPreservedAssistantTiming(chosen, other);
+  const merged = withPreservedAssistantTiming(chosen, other);
+  // The agent run writes usage on the server copy; a later client save must not roll it back.
+  const otherUsage = other.contextWindowUsage;
+  if (
+    otherUsage &&
+    (otherUsage.updatedAt ?? 0) > (merged.contextWindowUsage?.updatedAt ?? 0)
+  ) {
+    return { ...merged, contextWindowUsage: otherUsage };
+  }
+  return merged;
 }
 
 export async function saveWebThreads(

@@ -30,12 +30,72 @@ export function parseAcpUsageUpdate(
   const size = finiteInt(update.size);
   if (used === undefined || size === undefined) return null;
   const costRaw = update.cost;
+  const costAmount =
+    costRaw && typeof costRaw === "object"
+      ? (costRaw as Record<string, unknown>).amount
+      : costRaw;
   const cost =
-    typeof costRaw === "number" && Number.isFinite(costRaw) ? costRaw : undefined;
+    typeof costAmount === "number" && Number.isFinite(costAmount) ? costAmount : undefined;
   return { used, size, cost, updatedAt: Date.now(), source: "acp" };
 }
 
-/** `session/prompt` result.usage (Cursor may add this before `usage_update` notifications). */
+/**
+ * Fold a new reading into the previous one. Claude Code sends `used: 0` when a
+ * session (re)starts to announce the window size before it knows the fill; the
+ * bridge starts a fresh ACP session every turn, so that placeholder must not
+ * wipe the fill the last turn reported.
+ */
+/** Prefer a CLI-reported window over estimate/model-id defaults (e.g. 1M vs 200k). */
+export function resolveContextWindowSize(
+  prev: ContextWindowUsage | undefined,
+  next: ContextWindowUsage,
+): number {
+  const nextSize = next.size > 0 ? next.size : 0;
+  const prevSize = prev && prev.size > 0 ? prev.size : 0;
+  if (next.source === "estimate" && prev?.source === "acp" && prevSize > nextSize) {
+    return prevSize;
+  }
+  if (next.source === "acp" && next.used === 0 && nextSize > 0) {
+    return nextSize;
+  }
+  return nextSize || prevSize || DEFAULT_CONTEXT_WINDOW;
+}
+
+export function mergeContextWindowUsage(
+  prev: ContextWindowUsage | undefined,
+  next: ContextWindowUsage,
+): ContextWindowUsage {
+  if (!prev) return next;
+
+  if (next.source === "acp" && next.used === 0) {
+    return {
+      ...prev,
+      size: resolveContextWindowSize(prev, next),
+      ...(next.cost !== undefined ? { cost: next.cost } : {}),
+      updatedAt: next.updatedAt,
+      source: prev.used > 0 ? prev.source : "acp",
+    };
+  }
+
+  const size = resolveContextWindowSize(prev, next);
+  if (next.used > 0) {
+    return { ...next, size };
+  }
+  if (prev.used <= 0) return { ...next, size };
+
+  return {
+    ...prev,
+    size,
+    ...(next.cost !== undefined ? { cost: next.cost } : {}),
+    updatedAt: next.updatedAt,
+  };
+}
+
+/**
+ * `session/prompt` result.usage, used only when the turn sent no `usage_update`.
+ * It is the turn's token spend (cache reads counted on every model call), so a
+ * total above the context window is not a fill level and is dropped.
+ */
 export function parseAcpPromptResultUsage(
   result: Record<string, unknown> | undefined,
   modelId?: string,
@@ -63,8 +123,9 @@ export function parseAcpPromptResultUsage(
     );
   if (!used) return null;
   const size = parseContextWindowSizeFromModelId(modelId ?? "") ?? DEFAULT_CONTEXT_WINDOW;
+  if (used > size) return null;
   return {
-    used: Math.min(used, size),
+    used,
     size,
     updatedAt: Date.now(),
     source: "acp",
@@ -101,22 +162,27 @@ type MessageLike = { content?: string; reasoning?: string };
 export function estimateContextWindowUsageFromMessages(
   messages: MessageLike[],
   modelId?: string,
+  knownWindowSize?: number,
 ): ContextWindowUsage | null {
   const parts: string[] = [];
   for (const m of messages) {
     if (m.content?.trim()) parts.push(m.content);
     if (m.reasoning?.trim()) parts.push(m.reasoning);
   }
-  return estimateContextWindowUsageFromText(parts, modelId);
+  return estimateContextWindowUsageFromText(parts, modelId, knownWindowSize);
 }
 
 export function estimateContextWindowUsageFromText(
   parts: string[],
   modelId?: string,
+  knownWindowSize?: number,
 ): ContextWindowUsage | null {
   const chars = parts.reduce((n, t) => n + t.length, 0);
   if (chars <= 0) return null;
-  const size = parseContextWindowSizeFromModelId(modelId ?? "") ?? DEFAULT_CONTEXT_WINDOW;
+  const size =
+    knownWindowSize && knownWindowSize > 0
+      ? knownWindowSize
+      : (parseContextWindowSizeFromModelId(modelId ?? "") ?? DEFAULT_CONTEXT_WINDOW);
   const used = Math.max(1, Math.round(chars / 4));
   return {
     used: Math.min(used, size),

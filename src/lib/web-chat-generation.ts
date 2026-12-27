@@ -1,7 +1,7 @@
 import type * as http from "node:http";
 
 import type { BridgeConfig } from "./config.js";
-import type { ContextWindowUsage } from "./acp-context-usage.js";
+import { mergeContextWindowUsage, type ContextWindowUsage } from "./acp-context-usage.js";
 import {
   finalizeWebThreadAssistant,
   updateWebThreadAssistantProgress,
@@ -79,6 +79,12 @@ const recentTurns = new Map<string, GenerationTurnTiming>();
 
 export function getRecentTurnTiming(threadId: string): GenerationTurnTiming | null {
   return recentTurns.get(threadId) ?? null;
+}
+
+export function getWebGenerationContextUsage(
+  threadId: string,
+): ContextWindowUsage | undefined {
+  return active.get(threadId)?.contextWindowUsage;
 }
 
 function rememberTurn(threadId: string, turn: GenerationTurnTiming): void {
@@ -232,6 +238,8 @@ export function startWebGeneration(
   threadId: string,
   workspaceId = "default",
   runInfo?: string,
+  /** Fill saved by the previous turn; the new ACP session starts from zero. */
+  previousUsage?: ContextWindowUsage,
 ): { signal: AbortSignal; existed: boolean } {
   const existing = active.get(threadId);
   if (existing?.status === "running") {
@@ -253,7 +261,7 @@ export function startWebGeneration(
     listeners: new Set(),
     persistTimer: null,
     usagePersistTimer: null,
-    contextWindowUsage: existing?.contextWindowUsage,
+    contextWindowUsage: existing?.contextWindowUsage ?? previousUsage,
     config,
   };
   active.set(threadId, gen);
@@ -261,30 +269,38 @@ export function startWebGeneration(
   return { signal: abortController.signal, existed: false };
 }
 
-function scheduleUsagePersist(gen: ActiveGeneration): void {
-  if (gen.usagePersistTimer) return;
-  gen.usagePersistTimer = setTimeout(() => {
+function persistUsageNow(gen: ActiveGeneration): void {
+  if (gen.usagePersistTimer) {
+    clearTimeout(gen.usagePersistTimer);
     gen.usagePersistTimer = null;
-    if (!gen.contextWindowUsage) return;
-    void updateWebThreadContextUsage(
-      gen.config,
-      gen.threadId,
-      gen.contextWindowUsage,
-      gen.workspaceId,
-    ).catch(() => undefined);
-  }, 600);
+  }
+  if (!gen.contextWindowUsage) return;
+  void updateWebThreadContextUsage(
+    gen.config,
+    gen.threadId,
+    gen.contextWindowUsage,
+    gen.workspaceId,
+  ).catch(() => undefined);
 }
 
+function scheduleUsagePersist(gen: ActiveGeneration): void {
+  if (gen.usagePersistTimer) return;
+  gen.usagePersistTimer = setTimeout(() => persistUsageNow(gen), 600);
+}
+
+/** Returns the usage after merging with the turn's previous reading (what clients should show). */
 export function appendWebGenerationContextUsage(
   threadId: string,
   usage: ContextWindowUsage,
-): void {
+): ContextWindowUsage {
   const gen = active.get(threadId);
-  if (!gen) return;
-  gen.contextWindowUsage = usage;
+  if (!gen) return usage;
+  const merged = mergeContextWindowUsage(gen.contextWindowUsage, usage);
+  gen.contextWindowUsage = merged;
   gen.updatedAt = Date.now();
-  notify(gen, { type: "context_usage", usage });
-  scheduleUsagePersist(gen);
+  notify(gen, { type: "context_usage", usage: merged });
+  if (merged.used > 0 || usage.source === "acp") scheduleUsagePersist(gen);
+  return merged;
 }
 
 export function setWebGenerationQueuePosition(
@@ -343,6 +359,7 @@ export function finishWebGeneration(
     thinkMs: turn.thinkMs,
   });
   flushPersist(gen, timing);
+  if (gen.usagePersistTimer) persistUsageNow(gen);
   for (const listener of gen.listeners) gen.listeners.delete(listener);
   active.delete(threadId);
   rememberTurn(threadId, turn);

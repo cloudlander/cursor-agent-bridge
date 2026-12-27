@@ -89,6 +89,7 @@ import {
 import {
   recordApiSession,
   syncWebThreadFromChatRequest,
+  getWebThreadContextUsage,
   webThreadAccountWithHistory,
   type WebThreadSyncMessage,
 } from "../chat-store.js";
@@ -100,6 +101,7 @@ import {
 } from "../tool-session-registry.js";
 import {
   appendWebGenerationContextUsage,
+  getWebGenerationContextUsage,
   appendWebGenerationDelta,
   setWebGenerationQueuePosition,
   detachWebChatClient,
@@ -1114,7 +1116,12 @@ export async function handleChatCompletions(
       const runInfo =
         (typeof body.runInfo === "string" && body.runInfo.trim().slice(0, 120)) ||
         `${accountProvider.id === "claude" ? "Claude" : "Cursor"}/${displayModel || "default"}:${mode}`;
-      const reg = startWebGeneration(config, webThreadId, workspaceId, runInfo);
+      const previousUsage = await getWebThreadContextUsage(
+        config,
+        webThreadId,
+        workspaceId,
+      ).catch(() => undefined);
+      const reg = startWebGeneration(config, webThreadId, workspaceId, runInfo, previousUsage);
       if (reg.existed) {
         writeGenerationSse(res, webThreadId);
         return;
@@ -1283,9 +1290,11 @@ export async function handleChatCompletions(
         modelCatalogName,
         mediaBlocks,
         writeReasoningDelta,
-        (usage) => {
-          contextUsageReported = true;
-          if (webThreadId) appendWebGenerationContextUsage(webThreadId, usage);
+        (reported) => {
+          const usage = webThreadId
+            ? appendWebGenerationContextUsage(webThreadId, reported)
+            : reported;
+          if (usage.used > 0) contextUsageReported = true;
           if (!res.writableEnded && !res.destroyed) {
             res.write(
               `data: ${JSON.stringify({ object: "bridge.context_usage", usage })}\n\n`,
@@ -1353,9 +1362,11 @@ export async function handleChatCompletions(
             if (text) {
               history.push({ content: text });
             }
+            const knownWindowSize = getWebGenerationContextUsage(webThreadId)?.size;
             const estimated = estimateContextWindowUsageFromMessages(
               history,
               displayModel ?? cursorModel,
+              knownWindowSize,
             );
             if (estimated) {
               appendWebGenerationContextUsage(webThreadId, estimated);

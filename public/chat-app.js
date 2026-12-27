@@ -1126,18 +1126,40 @@
     return String(Math.round(n));
   }
 
-  function applyContextUsageToThread(thread, usage) {
+  /**
+   * `live` readings arrive while a turn runs and only drive the label; the bar
+   * shows the saved usage and takes the last live reading when the turn ends.
+   */
+  function applyContextUsageToThread(thread, usage, live = false) {
     if (!thread || !usage) return;
-    const used = Number(usage.used);
+    let used = Number(usage.used);
     const size = Number(usage.size);
     if (!Number.isFinite(used) || !Number.isFinite(size)) return;
-    thread.contextWindowUsage = {
+    const saved = thread.contextWindowUsage;
+    const prev = live ? thread.liveContextUsage || saved : saved;
+    // ACP announces the window with used=0 when each turn's session starts.
+    if (used === 0 && prev?.used > 0) used = prev.used;
+    const next = {
       used,
       size,
       cost: Number.isFinite(Number(usage.cost)) ? Number(usage.cost) : undefined,
       updatedAt: usage.updatedAt || Date.now(),
-      source: usage.source === 'acp' ? 'acp' : usage.source === 'estimate' ? 'estimate' : thread.contextWindowUsage?.source,
+      source: usage.source === 'acp' ? 'acp' : usage.source === 'estimate' ? 'estimate' : prev?.source,
     };
+    if (live) thread.liveContextUsage = next;
+    else thread.contextWindowUsage = next;
+  }
+
+  function commitLiveContextUsage(thread) {
+    if (!thread?.liveContextUsage) return;
+    thread.contextWindowUsage = thread.liveContextUsage;
+    delete thread.liveContextUsage;
+    if (thread.id === state.activeId) renderContextUsage();
+  }
+
+  function contextUsagePct(usage) {
+    if (!usage || !(usage.size > 0)) return 0;
+    return Math.min(100, Math.max(0, (usage.used / usage.size) * 100));
   }
 
   function renderContextUsage() {
@@ -1145,21 +1167,24 @@
     const fill = $('chat-context-usage-fill');
     const label = $('chat-context-usage-label');
     if (!wrap || !fill || !label) return;
-    const usage = activeThread()?.contextWindowUsage;
-    if (!usage || !usage.size) {
+    const thread = activeThread();
+    const saved = thread?.contextWindowUsage;
+    const live = isBusy(thread) ? thread?.liveContextUsage : null;
+    const shown = live || saved;
+    if (!shown || !shown.size) {
       wrap.classList.add('hidden');
       wrap.hidden = true;
       return;
     }
-    const pct = usage.size > 0 ? Math.min(100, Math.max(0, (usage.used / usage.size) * 100)) : 0;
-    fill.style.width = `${pct.toFixed(1)}%`;
-    const pctLabel = usage.size > 0 ? ` · ${pct.toFixed(1)}%` : '';
-    const approx = usage.source === 'estimate' ? '~' : '';
-    label.textContent = `Context ${approx}${formatContextTokens(usage.used)} / ${formatContextTokens(usage.size)}${pctLabel}`;
+    fill.style.width = `${contextUsagePct(saved).toFixed(1)}%`;
+    const pct = contextUsagePct(shown);
+    const approx = shown.source === 'estimate' ? '~' : '';
+    label.textContent = `Context ${approx}${formatContextTokens(shown.used)} / ${formatContextTokens(shown.size)} · ${pct.toFixed(1)}%`;
     wrap.classList.remove('hidden');
     wrap.hidden = false;
-    wrap.title =
-      usage.source === 'estimate'
+    wrap.title = live
+      ? 'Label: live usage reported by the CLI for the running turn. Bar: saved session usage; it catches up when the turn ends.'
+      : shown.source === 'estimate'
         ? 'Estimated from conversation size (Cursor CLI does not yet send ACP usage_update). Replaced automatically when the CLI reports usage.'
         : 'Model-reported context window usage for this session';
   }
@@ -1572,7 +1597,9 @@
       if (gen.error) msg.errorDetail = gen.error;
       if (!msg.content?.trim()) msg.content = gen.error || 'Generation failed';
     }
-    if (gen.contextWindowUsage) applyContextUsageToThread(thread, gen.contextWindowUsage);
+    if (gen.contextWindowUsage) {
+      applyContextUsageToThread(thread, gen.contextWindowUsage, gen.status === 'running');
+    }
     setQueuePosition(msg, gen.queuePosition);
   }
 
@@ -1608,8 +1635,9 @@
       if (thread.readOnly || !state.dirtyThreadIds.has(thread.id)) continue;
       const id = thread.workspaceId || state.currentWorkspaceId || 'default';
       if (!groups.has(id)) groups.set(id, []);
+      const { liveContextUsage: _live, ...saved } = thread;
       groups.get(id).push({
-        ...thread,
+        ...saved,
         source: 'web',
         title: explicitTitle(thread.title) || null,
       });
@@ -6041,7 +6069,9 @@
         if (event.error) msg.errorDetail = event.error;
         if (!msg.content?.trim()) msg.content = event.error || 'Generation failed';
       }
-      if (event.contextWindowUsage) applyContextUsageToThread(thread, event.contextWindowUsage);
+      if (event.contextWindowUsage) {
+        applyContextUsageToThread(thread, event.contextWindowUsage, event.status === 'running');
+      }
       setQueuePosition(msg, event.queuePosition);
       return;
     }
@@ -6050,7 +6080,7 @@
       return;
     }
     if (event.type === 'context_usage') {
-      applyContextUsageToThread(thread, event.usage);
+      applyContextUsageToThread(thread, event.usage, true);
       if (thread.id === state.activeId) renderContextUsage();
       return;
     }
@@ -6147,6 +6177,7 @@
       delete msg.queuePosition;
       sanitizeAssistantMessage(msg);
       state.streams.delete(thread.id);
+      commitLiveContextUsage(thread);
       settleCandidates(thread);
       if (!msg.interrupted) touch(thread);
       else applyAutoTitle(thread);
@@ -6308,7 +6339,7 @@
           try { json = JSON.parse(data); } catch { continue; }
           if (json.error) throw new Error(json.error.message || 'Agent error');
           if (json.object === 'bridge.context_usage' && json.usage) {
-            applyContextUsageToThread(thread, json.usage);
+            applyContextUsageToThread(thread, json.usage, true);
             if (thread.id === state.activeId) renderContextUsage();
             continue;
           }
@@ -6359,6 +6390,7 @@
       delete msg.queuePosition;
       sanitizeAssistantMessage(msg);
       state.streams.delete(thread.id);
+      commitLiveContextUsage(thread);
       settleCandidates(thread);
       if (!msg.interrupted) touch(thread);
       else applyAutoTitle(thread);

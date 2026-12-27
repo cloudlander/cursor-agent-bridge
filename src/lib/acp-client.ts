@@ -139,6 +139,7 @@ function runAcpTurn(
   output: TurnOutput,
 ): Promise<AcpStreamResult> {
   const blocks = normalizeAcpPrompt(prompt);
+  let sawUsageUpdate = false;
   return new Promise((resolve, reject) => {
     const connection = new AcpConnection(command, args, {
       cwd: opts.cwd,
@@ -150,7 +151,10 @@ function runAcpTurn(
       onAgentThoughtChunk: output.onThought,
       onSessionUpdate: (update) => {
         const usage = parseAcpUsageUpdate(update);
-        if (usage) output.onContextWindowUsage?.(usage);
+        if (usage) {
+          sawUsageUpdate = true;
+          output.onContextWindowUsage?.(usage);
+        }
       },
       onPermission: (params) =>
         opts.autoApprovePermissions
@@ -200,7 +204,9 @@ function runAcpTurn(
       )
       .then(
         (result) => {
-          const usage = parseAcpPromptResultUsage(result as Record<string, unknown> | undefined, opts.model);
+          const usage = sawUsageUpdate
+            ? null
+            : parseAcpPromptResultUsage(result as Record<string, unknown> | undefined, opts.model);
           if (usage) output.onContextWindowUsage?.(usage);
           finish(0, connection.stderr);
         },

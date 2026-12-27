@@ -2099,7 +2099,7 @@ body.chat-right-panel-dragging * {
   height: 100%;
   width: 0%;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--accent), var(--accent-2, var(--accent)));
+  background: linear-gradient(90deg, var(--blue), var(--purple));
   transition: width 0.35s ease;
 }
 
