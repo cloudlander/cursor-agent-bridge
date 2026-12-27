@@ -2904,6 +2904,9 @@ body.chat-right-panel-dragging * {
   border-radius: 5px;
 }
 .chat-fold:hover { background: var(--panel-2); color: var(--text); }
+.chat-fold:disabled { opacity: 0.35; cursor: default; }
+.chat-fold:disabled:hover { background: transparent; color: var(--dim); }
+.chat-group-label:disabled { opacity: 0.5; cursor: default; }
 .chat-workspace-name {
   flex: 1;
   min-width: 0;

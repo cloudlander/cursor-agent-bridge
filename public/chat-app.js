@@ -2379,6 +2379,9 @@
     const todayStart = new Date().setHours(0, 0, 0, 0);
     const nodes = [];
     let anyMatch = false;
+    // While a search or the Web/API source filter is active, workspaces/groups are forced open so matches stay visible;
+    // the fold controls are disabled rather than dead buttons that write ignored fold state.
+    const filtering = !!(q || state.sourceFilter);
 
     for (const ws of state.workspaces) {
       // Archived workspaces only appear while searching, when "show archived" is on, or while one is open.
@@ -2439,8 +2442,9 @@
         el('button', {
           type: 'button',
           class: 'chat-fold',
-          title: collapsed ? 'Expand workspace' : 'Collapse workspace',
+          title: filtering ? 'Always expanded while filtering' : collapsed ? 'Expand workspace' : 'Collapse workspace',
           'aria-expanded': collapsed ? 'false' : 'true',
+          disabled: filtering || undefined,
           onclick: e => { e.stopPropagation(); void toggleWorkspaceFold(ws.id); },
         }, collapsed ? '▶' : '▼'),
         busy && collapsed ? el('button', {
@@ -2481,13 +2485,14 @@
             body.push(el('li', {
               class: `chat-group-row${groupBusy && groupCollapsed ? ' generating' : ''}`,
               'data-group-key': groupKey(ws.id, label),
-              onclick: () => toggleGroupFold(ws.id, label),
+              onclick: () => { if (!filtering) toggleGroupFold(ws.id, label); },
             },
               el('button', {
                 type: 'button',
                 class: 'chat-fold',
-                title: groupCollapsed ? 'Expand group' : 'Collapse group',
+                title: filtering ? 'Always expanded while filtering' : groupCollapsed ? 'Expand group' : 'Collapse group',
                 'aria-expanded': groupCollapsed ? 'false' : 'true',
+                disabled: filtering || undefined,
                 onclick: e => { e.stopPropagation(); toggleGroupFold(ws.id, label); },
               }, groupCollapsed ? '▶' : '▼'),
               groupBusy && groupCollapsed ? el('button', {
@@ -2504,6 +2509,8 @@
               el('button', {
                 type: 'button',
                 class: 'chat-group-label',
+                title: filtering ? 'Always expanded while filtering' : undefined,
+                disabled: filtering || undefined,
                 onclick: e => { e.stopPropagation(); toggleGroupFold(ws.id, label); },
               }, label),
               el('span', { class: 'chat-fold-count' }, String(items.length)),
@@ -2533,6 +2540,7 @@
   }
 
   async function toggleWorkspaceFold(id) {
+    if (state.searchQuery.trim() || state.sourceFilter) return;
     const collapsed = isWorkspaceCollapsed(id);
     setWorkspaceCollapsed(id, !collapsed);
     if (collapsed) state.workspaceLoadFailed.delete(id);
@@ -2577,6 +2585,7 @@
   }
 
   function toggleGroupFold(workspaceId, label) {
+    if (state.searchQuery.trim() || state.sourceFilter) return;
     const key = groupKey(workspaceId, label);
     if (state.folds.groups[key]) delete state.folds.groups[key];
     else state.folds.groups[key] = true;
