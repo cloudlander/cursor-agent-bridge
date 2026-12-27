@@ -4,6 +4,8 @@
   const POLL_MS = 60_000;
   const SEEN_KEY = 'upstreamSyncBannerSeenId';
 
+  let runInFlight = false;
+
   function $(id) {
     return document.getElementById(id);
   }
@@ -47,18 +49,58 @@
     } catch {
       /* ignore */
     }
-    const bar = $('upstream-sync-banner');
-    if (bar) {
-      bar.classList.add('hidden');
-      bar.hidden = true;
-      bar.replaceChildren();
+    await refreshUpstreamSyncBanner();
+  }
+
+  async function runCheck() {
+    if (runInFlight) return;
+    runInFlight = true;
+    const runBtn = $('upstream-sync-run-btn');
+    if (runBtn) {
+      runBtn.disabled = true;
+      runBtn.textContent = 'Checking…';
+    }
+    try {
+      const res = await fetch(bridgePath('/api/upstream-sync/run'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data?.error || `Check failed (HTTP ${res.status})`;
+        dashboardToast(msg, 'err');
+      }
+    } catch (err) {
+      dashboardToast(err instanceof Error ? err.message : 'Check failed', 'err');
+    } finally {
+      runInFlight = false;
+      await refreshUpstreamSyncBanner();
     }
   }
 
-  function renderBanner(banner) {
+  function statusText(state) {
+    if (!state) return 'Upstream check has not run yet.';
+    if (state.running) return 'Upstream check in progress…';
+    if (state.lastOutcome === 'update-available') {
+      return `Upstream ${state.upstreamTag || ''} is newer than local ${state.localVersion || '?'} — run the built-in upstream-sync skill.`;
+    }
+    if (state.lastOutcome === 'up-to-date') {
+      return `Upstream is up to date (local ${state.localVersion || '?'}, upstream ${state.upstreamTag || '?'}).`;
+    }
+    if (state.lastOutcome === 'failure') {
+      return `Upstream check failed: ${state.message || state.error || 'unknown error'}`;
+    }
+    return 'Upstream check has not run yet.';
+  }
+
+  function renderBanner(data) {
     const bar = $('upstream-sync-banner');
     if (!bar) return;
-    if (!banner) {
+    const options = data?.options;
+    const banner = data?.banner;
+    const state = data?.state;
+    if (!options?.enabled) {
       bar.classList.add('hidden');
       bar.hidden = true;
       bar.replaceChildren();
@@ -67,57 +109,66 @@
 
     bar.classList.remove('hidden');
     bar.hidden = false;
-    bar.dataset.kind = banner.kind;
+    bar.dataset.kind = banner ? banner.kind : 'info';
     bar.replaceChildren();
 
     const text = el('div', { class: 'upstream-sync-banner-text' });
-    text.appendChild(el('strong', {}, banner.title));
-    if (banner.detail) {
-      text.appendChild(document.createTextNode(` — ${banner.detail}`));
-    }
-    if (banner.needsRestart) {
-      text.appendChild(
-        el('span', { class: 'upstream-sync-banner-restart' }, ' Restart the proxy to apply server changes.'),
-      );
+    if (banner) {
+      text.appendChild(el('strong', {}, banner.title));
+      if (banner.detail) {
+        text.appendChild(document.createTextNode(` — ${banner.detail}`));
+      }
+    } else {
+      text.appendChild(el('strong', {}, 'Upstream sync'));
+      text.appendChild(document.createTextNode(` — ${statusText(state)}`));
     }
 
     const actions = el('div', { class: 'upstream-sync-banner-actions' });
-    if (banner.needsRestart && $('toasts')) {
-      const restartBtn = el(
-        'button',
-        { type: 'button', class: 'btn small primary' },
-        'Restart proxy',
+
+    const runBtn = el(
+      'button',
+      { id: 'upstream-sync-run-btn', type: 'button', class: 'btn small' },
+      runInFlight ? 'Checking…' : 'Run check',
+    );
+    runBtn.disabled = runInFlight;
+    runBtn.addEventListener('click', () => void runCheck());
+    actions.appendChild(runBtn);
+
+    if (banner && banner.href && banner.actionLabel) {
+      const link = el(
+        'a',
+        { type: 'button', class: 'btn small primary', href: typeof bridgePath === 'function' ? bridgePath(banner.href) : banner.href },
+        banner.actionLabel,
       );
-      restartBtn.addEventListener('click', () => {
-        const ctrl = document.querySelector('[data-action="restart"]');
-        if (ctrl) ctrl.click();
-        else dashboardToast('Use your process manager to restart the proxy.', 'warn');
-      });
-      actions.appendChild(restartBtn);
+      actions.appendChild(link);
     }
-    actions.appendChild(
-      el(
+
+    if (banner) {
+      const dismissBtn = el(
         'button',
         { type: 'button', class: 'btn small' },
         'Dismiss',
-      ),
-    );
-    actions.lastChild.addEventListener('click', () => void dismissBanner());
+      );
+      dismissBtn.addEventListener('click', () => void dismissBanner());
+      actions.appendChild(dismissBtn);
+    }
 
     bar.appendChild(text);
     bar.appendChild(actions);
 
-    try {
-      const seen = sessionStorage.getItem(SEEN_KEY);
-      if (seen !== banner.id) {
-        sessionStorage.setItem(SEEN_KEY, banner.id);
-        if ($('toasts')) {
-          const kind = banner.kind === 'error' ? 'err' : banner.kind === 'success' ? 'ok' : 'warn';
-          dashboardToast(banner.title, kind);
+    if (banner) {
+      try {
+        const seen = sessionStorage.getItem(SEEN_KEY);
+        if (seen !== banner.id) {
+          sessionStorage.setItem(SEEN_KEY, banner.id);
+          if ($('toasts')) {
+            const kind = banner.kind === 'error' ? 'err' : banner.kind === 'success' ? 'ok' : 'warn';
+            dashboardToast(banner.title, kind);
+          }
         }
+      } catch {
+        /* ignore */
       }
-    } catch {
-      /* ignore */
     }
   }
 
@@ -126,13 +177,16 @@
       const res = await fetch(bridgePath('/api/upstream-sync'));
       if (!res.ok) return;
       const data = await res.json();
-      renderBanner(data.banner);
+      renderBanner(data);
     } catch {
       /* ignore */
     }
   }
 
   function start() {
+    // Dashboard-only: the script is loaded only by index.html; bail on any
+    // other page so the banner never appears on Chat or other routes.
+    if (!$('upstream-sync-banner')) return;
     void refreshUpstreamSyncBanner();
     setInterval(() => void refreshUpstreamSyncBanner(), POLL_MS);
   }
