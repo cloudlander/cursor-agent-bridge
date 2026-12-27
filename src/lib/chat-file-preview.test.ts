@@ -47,6 +47,8 @@ describe("ChatFilePreview.previewInfo", () => {
     expect(p.previewInfo(b64("/tmp/1185914/app.log"))).toMatchObject({ kind: "text", lang: "" });
     expect(p.previewInfo(b64("/tmp/q.sql"))).toMatchObject({ kind: "text", lang: "sql" });
     expect(p.previewInfo(b64("/tmp/README.md"))).toMatchObject({ kind: "markdown" });
+    expect(p.previewInfo(b64("/tmp/flow.mmd"))).toMatchObject({ kind: "mermaid" });
+    expect(p.previewInfo(b64("/tmp/flow.mermaid"))).toMatchObject({ kind: "mermaid" });
   });
 
   it("handles unicode paths and a bridge URL prefix", () => {

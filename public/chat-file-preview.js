@@ -7,6 +7,7 @@
   const VIDEO = new Set(['mp4', 'webm', 'mov', 'ogv']);
   const AUDIO = new Set(['mp3', 'wav', 'ogg', 'm4a']);
   const MARKDOWN = new Set(['md', 'markdown']);
+  const MERMAID = new Set(['mmd', 'mermaid']);
   /** Extension -> highlight.js language ('' = plain text). */
   const TEXT = {
     txt: '', log: '', out: '', csv: '', tsv: '', conf: '', cfg: '', ini: '', properties: '', env: '',
@@ -53,7 +54,7 @@
   /**
    * Whether a workspace-file link can be shown in the Chat preview window, guessed from the file
    * extension. Returns { kind, name, lang, previewUrl, downloadUrl } or null.
-   * kind: image | video | audio | pdf | markdown | text.
+   * kind: image | video | audio | pdf | markdown | mermaid | text.
    */
   function previewInfo(href) {
     const filePath = workspaceFilePath(href);
@@ -74,6 +75,7 @@
     else if (AUDIO.has(ext)) { kind = 'audio'; previewUrl = inline; }
     else if (ext === 'pdf') { kind = 'pdf'; previewUrl = inline; }
     else if (MARKDOWN.has(ext)) kind = 'markdown';
+    else if (MERMAID.has(ext)) kind = 'mermaid';
     else if (Object.prototype.hasOwnProperty.call(TEXT, ext)) { kind = 'text'; lang = TEXT[ext]; }
     if (!kind) return null;
     return { kind, name, lang, previewUrl, downloadUrl };

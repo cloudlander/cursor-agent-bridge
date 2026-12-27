@@ -480,9 +480,12 @@
       readTextCapped(url, FILE_PREVIEW_MAX_BYTES).then(({ text, truncated }) => {
         const content = kind === 'markdown'
           ? el('div', { class: 'chat-bubble', html: renderMarkdown(text) })
-          : el('pre', {}, el('code', { class: 'hljs', html: highlightCode(text, lang) }));
+          : kind === 'mermaid'
+            ? el('div', { class: 'chat-bubble', html: mermaidBlockHtml(text) })
+            : el('pre', {}, el('code', { class: 'hljs', html: highlightCode(text, lang) }));
         body.replaceChildren(content);
         wireCopyButtons(content);
+        if (kind === 'markdown' || kind === 'mermaid') wireMermaidDiagrams(content);
         if (truncated) {
           body.appendChild(el('p', { class: 'muted-text' }, `Showing the first ${FILE_PREVIEW_MAX_BYTES / 1024} KB. Download for the full file.`));
         }
