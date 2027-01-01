@@ -17,6 +17,13 @@ async function waitFor(check: () => boolean, ms = 10_000): Promise<void> {
   }
 }
 
+function waitForPluginReady(id: string): Promise<void> {
+  return waitFor(() => {
+    const st = getPluginDeployStatus(id)?.state;
+    return st !== "installing" && st !== "deploying";
+  });
+}
+
 describe("background plugin deploy", () => {
   let tmp: string;
   let config: BridgeConfig;
@@ -63,10 +70,14 @@ describe("background plugin deploy", () => {
     fs.writeFileSync(path.join(shs, "setup.sh"), 'sleep 0.3; echo "$SHS_URL" > "$HOME/setup-ran"\n');
     const plugin = await installPlugin(config, "mp", "shs", { background: true });
     expect(plugin.deployed?.mcpServers).toEqual([]);
-    expect(getPluginDeployStatus("mp/shs")).toMatchObject({
-      state: "deploying",
-      mcpKeys: ["plugin-shs-history"],
+    const early = getPluginDeployStatus("mp/shs");
+    expect(early?.state === "installing" || early?.state === "deploying").toBe(true);
+
+    await waitFor(() => {
+      const st = getPluginDeployStatus("mp/shs");
+      return st?.state === "deploying" || st?.state === "deployed";
     });
+    expect(getPluginDeployStatus("mp/shs")?.mcpKeys).toEqual(["plugin-shs-history"]);
 
     const row = listMcpTools(config).find((m) => m.name === "plugin-shs-history");
     expect(row).toMatchObject({ status: "deploying", source: "plugin" });
@@ -75,7 +86,7 @@ describe("background plugin deploy", () => {
     expect(summary.unavailable).toEqual([]);
     expect(summary.overall).not.toBe("unavailable");
 
-    await waitFor(() => getPluginDeployStatus("mp/shs")?.state !== "deploying");
+    await waitForPluginReady("mp/shs");
     expect(getPluginDeployStatus("mp/shs")?.state).toBe("deployed");
     expect(fs.existsSync(path.join(tmp, "setup-ran"))).toBe(true);
     expect(readRegistry(config).plugins[0].deployed?.mcpServers).toEqual(["plugin-shs-history"]);
@@ -90,7 +101,7 @@ describe("background plugin deploy", () => {
       '[ -n "$SHS_URL" ] || { echo "SHS_URL missing" >&2; exit 3; }\n',
     );
     await installPlugin(config, "mp", "shs", { background: true });
-    await waitFor(() => getPluginDeployStatus("mp/shs")?.state !== "deploying");
+    await waitForPluginReady("mp/shs");
     const failed = getPluginDeployStatus("mp/shs");
     expect(failed?.state).toBe("failed");
     expect(failed?.error).toContain("exited with 3");
@@ -101,13 +112,13 @@ describe("background plugin deploy", () => {
 
     await patchPluginConfig(config, "mp/shs", { env: { SHS_URL: "http://x" } });
     expect(getPluginDeployStatus("mp/shs")?.state).toBe("deploying");
-    await waitFor(() => getPluginDeployStatus("mp/shs")?.state !== "deploying");
+    await waitForPluginReady("mp/shs");
     expect(getPluginDeployStatus("mp/shs")?.state).toBe("deployed");
   });
 
   it("forgets the status on uninstall", async () => {
     await installPlugin(config, "mp", "shs", { background: true });
-    await waitFor(() => getPluginDeployStatus("mp/shs")?.state !== "deploying");
+    await waitForPluginReady("mp/shs");
     await uninstallPlugin(config, "mp/shs");
     expect(getPluginDeployStatus("mp/shs")).toBeUndefined();
   });

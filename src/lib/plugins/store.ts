@@ -186,8 +186,8 @@ export function writeRegistry(config: BridgeConfig, reg: Registry): void {
 
 // Serialize registry mutations so concurrent API calls cannot clobber each other.
 let queue: Promise<unknown> = Promise.resolve();
-export function withRegistryLock<T>(fn: () => Promise<T>): Promise<T> {
-  const next = queue.then(fn, fn);
+export function withRegistryLock<T>(fn: () => T | Promise<T>): Promise<T> {
+  const next = queue.then(() => Promise.resolve(fn()), () => Promise.resolve(fn()));
   queue = next.catch(() => undefined);
   return next;
 }

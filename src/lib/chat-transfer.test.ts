@@ -8,8 +8,8 @@ const root = path.dirname(path.dirname(path.dirname(fileURLToPath(import.meta.ur
 
 type Parsed = { title: string; model: string; mode: string; messages: Array<Record<string, unknown>> };
 type ChatTransfer = {
-  chatToJson: (thread: unknown, title: string) => string;
-  chatToMarkdown: (thread: unknown, title: string) => string;
+  chatToJson: (thread: unknown, title: string, opts?: { includeReasoning?: boolean }) => string;
+  chatToMarkdown: (thread: unknown, title: string, opts?: { includeReasoning?: boolean }) => string;
   parseChatJson: (text: string) => Parsed;
   parseChatMarkdown: (text: string) => Parsed;
   parseChatFile: (filename: string, text: string) => Parsed;
@@ -30,7 +30,7 @@ const thread = {
   mode: "plan",
   messages: [
     { role: "user", content: "hello", attachments: [{ name: "a.txt", path: "/x/a.txt" }] },
-    { role: "assistant", content: "hi", runInfo: "Cursor/m1:plan", candidate: true, picked: true },
+    { role: "assistant", content: "hi", runInfo: "Cursor/m1:plan", candidate: true, picked: true, reasoning: "step one\nstep two", thinkMs: 1200 },
     { role: "assistant", content: "partial", streaming: true },
   ],
 };
@@ -41,8 +41,15 @@ describe("chat JSON export", () => {
     expect(parsed).toMatchObject({ title: "My chat", model: "m1", mode: "plan" });
     expect(parsed.messages).toEqual([
       { role: "user", content: "hello\n\n[Attached: a.txt]" },
-      { role: "assistant", content: "hi", runInfo: "Cursor/m1:plan", candidate: true, picked: true },
+      { role: "assistant", content: "hi", runInfo: "Cursor/m1:plan", candidate: true, picked: true, thinkMs: 1200 },
     ]);
+  });
+
+  it("keeps the reasoning trace only when asked", () => {
+    const without = t.parseChatJson(t.chatToJson(thread, "T"));
+    expect(without.messages[1]).not.toHaveProperty("reasoning");
+    const withReasoning = t.parseChatJson(t.chatToJson(thread, "T", { includeReasoning: true }));
+    expect(withReasoning.messages[1]).toMatchObject({ reasoning: "step one\nstep two", thinkMs: 1200 });
   });
 
   it("rejects files that are not chat exports", () => {
@@ -64,6 +71,15 @@ describe("chat Markdown import", () => {
       { role: "user", content: "hello" },
       { role: "assistant", content: "hi" },
     ]);
+  });
+
+  it("includes the reasoning trace only when asked", () => {
+    const plain = t.chatToMarkdown(thread, "T");
+    expect(plain).not.toContain("step one");
+    const withReasoning = t.chatToMarkdown(thread, "T", { includeReasoning: true });
+    expect(withReasoning).toContain("> **Thought process**");
+    expect(withReasoning).toContain("> step one\n> step two");
+    expect(withReasoning).toContain("## Agent");
   });
 
   it("does not split on section-looking lines inside code fences", () => {

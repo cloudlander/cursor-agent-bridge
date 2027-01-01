@@ -85,6 +85,17 @@ const MUTATION_BTN_IDS = [
   "add-mp-btn",
 ];
 
+let pluginsPageReady = false;
+let pluginsLifecycleBusy = false;
+
+function isPluginLifecycleBusy(st) {
+  return st?.state === "installing" || st?.state === "deploying";
+}
+
+function arePluginsInteractionsLocked() {
+  return !pluginsPageReady || pluginsLifecycleBusy;
+}
+
 function setMutationButtonsDisabled(disabled) {
   for (const id of MUTATION_BTN_IDS) {
     const b = $(id);
@@ -92,17 +103,33 @@ function setMutationButtonsDisabled(disabled) {
   }
 }
 
-const INIT_POLL_MS = 400;
+function syncPluginsInteractionLock() {
+  setMutationButtonsDisabled(arePluginsInteractionsLocked());
+}
+
+function btnDisabledAttr() {
+  return arePluginsInteractionsLocked() ? " disabled" : "";
+}
+
+const INIT_POLL_MS_INITIAL = 2000;
+const INIT_POLL_MS_MAX = 10000;
 const INIT_WAIT_MS = 45 * 60 * 1000;
+
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 async function waitForRegistryInit() {
   const deadline = Date.now() + INIT_WAIT_MS;
+  let pollMs = INIT_POLL_MS_INITIAL;
   while (Date.now() < deadline) {
     const st = await api("/api/plugins/init-status");
     if (st.phase === "ready") return;
     if (st.phase === "error") {
       throw new Error(st.error || "Plugin registry initialization failed");
     }
+    await delayMs(pollMs);
+    pollMs = Math.min(INIT_POLL_MS_MAX, Math.round(pollMs * 1.25));
   }
   throw new Error("Plugin registry initialization timed out");
 }
@@ -137,6 +164,7 @@ async function loadMarketplaces() {
       btn.className = "btn small";
       btn.textContent = "Remove";
       btn.style.marginLeft = "8px";
+      btn.disabled = arePluginsInteractionsLocked();
       btn.onclick = () => removeMp(m.id);
       li.appendChild(btn);
     }
@@ -234,6 +262,7 @@ function renderPluginCard(p) {
   const srcHtml = src
     ? `<p class="plugin-source-line muted-text mono" title="${esc(src.title)}"><span class="badge muted">${esc(src.kind)}</span> ${srcLabel}</p>`
     : "";
+  const lock = btnDisabledAttr();
   return `
     <article class="catalog-plugin-card" style="border: 1px solid var(--border-soft); border-radius: 8px; padding: 12px; margin-bottom: 10px;">
       <div style="display:flex; justify-content: space-between; gap: 8px; align-items: flex-start;">
@@ -256,12 +285,12 @@ function renderPluginCard(p) {
         <div style="flex-shrink: 0;">
           ${
             p.installed
-              ? `<button class="btn small" data-config="${esc(p.marketplaceId)}/${esc(p.name)}">Configure</button> <button class="btn small" data-add-instance="${esc(p.marketplaceId)}" data-name="${esc(p.name)}" title="Install another copy with its own configuration">Add instance</button>`
+              ? `<button class="btn small" data-config="${esc(p.marketplaceId)}/${esc(p.name)}"${lock}>Configure</button> <button class="btn small" data-add-instance="${esc(p.marketplaceId)}" data-name="${esc(p.name)}" title="Install another copy with its own configuration"${lock}>Add instance</button>`
               : `${
                   p.cliDeployed
-                    ? `<button class="btn small" data-oauth-mp="${esc(p.marketplaceId)}" data-oauth-name="${esc(p.name)}">OAuth login</button> `
+                    ? `<button class="btn small" data-oauth-mp="${esc(p.marketplaceId)}" data-oauth-name="${esc(p.name)}"${lock}>OAuth login</button> `
                     : ""
-                }<button class="btn small primary" data-install="${esc(p.marketplaceId)}" data-name="${esc(p.name)}">${p.cliCache || p.cliDeployed ? "Import" : "Install"}</button>`
+                }<button class="btn small primary" data-install="${esc(p.marketplaceId)}" data-name="${esc(p.name)}"${lock}>${p.cliCache || p.cliDeployed ? "Import" : "Install"}</button>`
           }
         </div>
       </div>
@@ -386,24 +415,96 @@ async function loadCatalog() {
   renderCatalogPagination({ total, page, pageSize });
 }
 
-const DEPLOY_POLL_MS = 3000;
-let deployPollTimer = null;
+const LIFECYCLE_POLL_MS = 3000;
+let lifecyclePollTimer = null;
+let installedPluginsCache = [];
+/** Refresh catalog once when a background install/update finishes (no /installed polls meanwhile). */
+let lifecycleWantsCatalogRefresh = false;
 
-function deployBadge(st) {
-  if (!st || st.state === "deployed") return "";
-  if (st.state === "deploying") {
-    const what = st.step === "setup" ? "installing dependencies (setup.sh)" : "writing MCP config";
-    return `<span class="badge blue" style="margin-left:6px;" title="Background deploy: ${esc(what)}">deploying…</span>`;
-  }
-  return `<span class="badge red" style="margin-left:6px;" title="${esc(st.error || "")}">deploy failed</span>`;
+function clearLifecyclePoll() {
+  clearTimeout(lifecyclePollTimer);
+  lifecyclePollTimer = null;
 }
 
-async function loadInstalled() {
-  const { plugins } = await api("/api/plugins/installed");
-  clearTimeout(deployPollTimer);
-  if (plugins.some((p) => p.deployStatus?.state === "deploying")) {
-    deployPollTimer = setTimeout(() => void loadInstalled().catch(() => {}), DEPLOY_POLL_MS);
+function mergePluginIntoInstalledCache(plugin) {
+  if (!plugin?.id) return;
+  const i = installedPluginsCache.findIndex((p) => p.id === plugin.id);
+  if (i >= 0) installedPluginsCache[i] = { ...installedPluginsCache[i], ...plugin };
+  else installedPluginsCache = [...installedPluginsCache, plugin];
+}
+
+function applyLifecycleStatuses(statuses) {
+  if (!statuses || !Object.keys(statuses).length) return;
+  installedPluginsCache = installedPluginsCache.map((p) => {
+    const st = statuses[p.id];
+    return st ? { ...p, deployStatus: st } : p;
+  });
+}
+
+async function finishLifecycleIfIdle() {
+  clearLifecyclePoll();
+  const stillBusy = installedPluginsCache.some((p) => isPluginLifecycleBusy(p.deployStatus));
+  pluginsLifecycleBusy = stillBusy;
+  syncPluginsInteractionLock();
+  if (stillBusy) return;
+  const refreshCatalog = lifecycleWantsCatalogRefresh;
+  lifecycleWantsCatalogRefresh = false;
+  try {
+    await loadInstalled();
+    if (refreshCatalog) await loadCatalog();
+  } catch {
+    /* keep optimistic UI until the user refreshes */
   }
+}
+
+async function pollLifecycleStatus() {
+  clearLifecyclePoll();
+  try {
+    const { statuses = {}, anyBusy } = await api("/api/plugins/lifecycle-status");
+    applyLifecycleStatuses(statuses);
+    pluginsLifecycleBusy =
+      anyBusy || installedPluginsCache.some((p) => isPluginLifecycleBusy(p.deployStatus));
+    syncPluginsInteractionLock();
+    renderInstalledPlugins(installedPluginsCache);
+    if (pluginsLifecycleBusy) {
+      lifecyclePollTimer = setTimeout(() => void pollLifecycleStatus(), LIFECYCLE_POLL_MS);
+    } else {
+      await finishLifecycleIfIdle();
+    }
+  } catch {
+    if (pluginsLifecycleBusy) {
+      lifecyclePollTimer = setTimeout(() => void pollLifecycleStatus(), LIFECYCLE_POLL_MS);
+    }
+  }
+}
+
+function scheduleLifecyclePoll() {
+  clearLifecyclePoll();
+  lifecyclePollTimer = setTimeout(() => void pollLifecycleStatus(), LIFECYCLE_POLL_MS);
+}
+
+function optimisticInstallingStatus(plugin) {
+  return {
+    state: "installing",
+    step: "fetch",
+    mcpKeys: plugin.deployStatus?.mcpKeys ?? plugin.deployed?.mcpServers ?? [],
+  };
+}
+
+function showInstallingForId(id) {
+  if (!installedPluginsCache.some((p) => p.id === id)) return;
+  pluginsLifecycleBusy = true;
+  syncPluginsInteractionLock();
+  const plugins = installedPluginsCache.map((p) =>
+    p.id === id ? { ...p, deployStatus: optimisticInstallingStatus(p) } : p,
+  );
+  installedPluginsCache = plugins;
+  renderInstalledPlugins(plugins);
+  scheduleLifecyclePoll();
+}
+
+function renderInstalledPlugins(plugins) {
+  const lock = btnDisabledAttr();
   const el = $("installed-list");
   if (!plugins.length) {
     el.innerHTML = '<div class="empty">No plugins installed yet.</div>';
@@ -425,11 +526,11 @@ async function loadInstalled() {
           ${p.deployStatus?.state === "failed" ? `<div class="mono" style="font-size: 12px; margin-top: 4px; color: var(--red); white-space: pre-wrap;">${esc(p.deployStatus.error || "")}</div><div class="muted-text" style="font-size: 12px;">Saving the configuration, Update or Enable retries the deploy.</div>` : ""}
         </div>
         <div style="display:flex; flex-wrap: wrap; gap: 6px;">
-          <button class="btn small" data-cfg="${esc(p.id)}">Configure</button>
-          <button class="btn small" data-upd="${esc(p.id)}">Update</button>
-          ${p.deployed?.mcpServers?.length || p.deployStatus?.mcpKeys?.length ? `<button class="btn small" data-inst-mp="${esc(p.marketplaceId)}" data-inst-name="${esc(p.baseName || p.name)}" title="Install another copy with its own configuration">Add instance</button>` : ""}
-          <button class="btn small" data-toggle="${esc(p.id)}" data-en="${p.enabled ? "0" : "1"}">${p.enabled ? "Disable" : "Enable"}</button>
-          <button class="btn small danger" data-un="${esc(p.id)}">Uninstall</button>
+          <button class="btn small" data-cfg="${esc(p.id)}"${lock}>Configure</button>
+          <button class="btn small" data-upd="${esc(p.id)}"${lock}>Update</button>
+          ${p.deployed?.mcpServers?.length || p.deployStatus?.mcpKeys?.length ? `<button class="btn small" data-inst-mp="${esc(p.marketplaceId)}" data-inst-name="${esc(p.baseName || p.name)}" title="Install another copy with its own configuration"${lock}>Add instance</button>` : ""}
+          <button class="btn small" data-toggle="${esc(p.id)}" data-en="${p.enabled ? "0" : "1"}"${lock}>${p.enabled ? "Disable" : "Enable"}</button>
+          <button class="btn small danger" data-un="${esc(p.id)}"${lock}>Uninstall</button>
         </div>
       </div>
     </article>`,
@@ -456,21 +557,58 @@ async function loadInstalled() {
   );
 }
 
+function deployBadge(st) {
+  if (!st || st.state === "deployed") return "";
+  if (st.state === "installing") {
+    return `<span class="badge blue" style="margin-left:6px;" title="Downloading plugin source">installing…</span>`;
+  }
+  if (st.state === "deploying") {
+    const what = st.step === "setup" ? "installing dependencies (setup.sh)" : "writing MCP config";
+    return `<span class="badge blue" style="margin-left:6px;" title="Background deploy: ${esc(what)}">deploying…</span>`;
+  }
+  const label = st.step === undefined && st.finishedAt && !st.mcpKeys?.length ? "install failed" : "deploy failed";
+  return `<span class="badge red" style="margin-left:6px;" title="${esc(st.error || "")}">${label}</span>`;
+}
+
+async function loadInstalled() {
+  const { plugins } = await api("/api/plugins/installed");
+  installedPluginsCache = plugins;
+  clearLifecyclePoll();
+  pluginsLifecycleBusy = plugins.some((p) => isPluginLifecycleBusy(p.deployStatus));
+  syncPluginsInteractionLock();
+  if (pluginsLifecycleBusy) scheduleLifecyclePoll();
+  renderInstalledPlugins(plugins);
+}
+
 async function installPlugin(marketplaceId, name, instanceName) {
   const pending = api("/api/plugins/install", {
     method: "POST",
     body: JSON.stringify(instanceName ? { marketplaceId, name, instanceName } : { marketplaceId, name }),
   });
   trackSlowPluginRpc(pending);
+  pluginsLifecycleBusy = true;
+  lifecycleWantsCatalogRefresh = true;
+  syncPluginsInteractionLock();
+  scheduleLifecyclePoll();
   try {
     const { plugin } = await pending;
-    await refreshAll();
+    mergePluginIntoInstalledCache(plugin);
+    renderInstalledPlugins(installedPluginsCache);
+    if (isPluginLifecycleBusy(plugin?.deployStatus)) scheduleLifecyclePoll();
+    else await finishLifecycleIfIdle();
     return plugin;
   } catch (e) {
     if (!instanceName && e.data?.code === "already_installed") {
       await addInstance(marketplaceId, name, e.data);
       return undefined;
     }
+    clearLifecyclePoll();
+    lifecycleWantsCatalogRefresh = false;
+    pluginsLifecycleBusy = installedPluginsCache.some((p) =>
+      isPluginLifecycleBusy(p.deployStatus),
+    );
+    syncPluginsInteractionLock();
+    void loadInstalled().catch(() => {});
     alert(e.message);
     return undefined;
   }
@@ -570,9 +708,18 @@ async function addInstance(marketplaceId, name, info) {
       body: JSON.stringify({ marketplaceId, name, instanceName }),
     });
     trackSlowPluginRpc(pending);
+    pluginsLifecycleBusy = true;
+    lifecycleWantsCatalogRefresh = true;
+    syncPluginsInteractionLock();
+    scheduleLifecyclePoll();
     try {
       const { plugin } = await pending;
-      await refreshAll();
+      mergePluginIntoInstalledCache(plugin);
+      renderInstalledPlugins(installedPluginsCache);
+      if (isPluginLifecycleBusy(plugin?.deployStatus)) scheduleLifecyclePoll();
+      else {
+        await finishLifecycleIfIdle();
+      }
       if (plugin?.id) await openConfig(plugin.id);
       return;
     } catch (e) {
@@ -584,15 +731,26 @@ async function addInstance(marketplaceId, name, info) {
 }
 
 async function updatePlugin(id) {
-  try {
-    await api(`/api/plugins/installed/${encodeURIComponent(id)}`, {
-      method: "POST",
-      body: JSON.stringify({ action: "update" }),
-    });
-    await refreshAll();
-  } catch (e) {
+  showInstallingForId(id);
+  const pending = api(`/api/plugins/installed/${encodeURIComponent(id)}`, {
+    method: "POST",
+    body: JSON.stringify({ action: "update" }),
+  });
+  trackSlowPluginRpc(pending);
+  lifecycleWantsCatalogRefresh = true;
+  scheduleLifecyclePoll();
+  void pending.catch(async (e) => {
+    clearLifecyclePoll();
+    pluginsLifecycleBusy = false;
+    lifecycleWantsCatalogRefresh = false;
+    syncPluginsInteractionLock();
+    try {
+      await loadInstalled();
+    } catch {
+      /* ignore */
+    }
     alert(e.message);
-  }
+  });
 }
 
 async function togglePlugin(id, enable) {
@@ -613,10 +771,24 @@ async function uninstallPlugin(id) {
     method: "DELETE",
   });
   trackSlowPluginRpc(pending);
+  pluginsLifecycleBusy = true;
+  lifecycleWantsCatalogRefresh = true;
+  syncPluginsInteractionLock();
+  installedPluginsCache = installedPluginsCache.filter((p) => p.id !== id);
+  renderInstalledPlugins(installedPluginsCache);
   try {
     await pending;
-    await refreshAll();
+    pluginsLifecycleBusy = false;
+    await finishLifecycleIfIdle();
   } catch (e) {
+    pluginsLifecycleBusy = false;
+    lifecycleWantsCatalogRefresh = false;
+    syncPluginsInteractionLock();
+    try {
+      await loadInstalled();
+    } catch {
+      /* ignore */
+    }
     alert(e.message);
   }
 }
@@ -1217,15 +1389,18 @@ let registryInitWatch = null;
 
 function startRegistryInitWatch() {
   if (registryInitWatch) return;
-  setMutationButtonsDisabled(true);
+  pluginsPageReady = false;
+  syncPluginsInteractionLock();
   registryInitWatch = (async () => {
     try {
       await waitForRegistryInit();
+      pluginsPageReady = true;
       firstPageLoad = false;
-      setMutationButtonsDisabled(false);
       await Promise.all([loadCatalog(), loadInstalled()]);
+      syncPluginsInteractionLock();
     } catch (e) {
-      setMutationButtonsDisabled(false);
+      pluginsPageReady = true;
+      syncPluginsInteractionLock();
       const el = $("catalog-list");
       if (el) {
         el.insertAdjacentHTML(

@@ -11,7 +11,7 @@ import {
 } from "./mcp-login.js";
 import { startClaudeMcpLogin } from "./mcp-login-claude.js";
 import { analyzePlugin } from "./manifest.js";
-import { appsDirOf, deleteApp } from "../dynamic-apps.js";
+import { appsDirOf, deleteApp, deployAppFromSource } from "../dynamic-apps.js";
 import { ensureRemoteMcpClients } from "./bridge-mcp-url.js";
 import { describeMcpServer, refreshMcpStatusAfterDeploy } from "../tools-manager.js";
 import {
@@ -70,6 +70,21 @@ import {
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Replace installed plugin files without holding the registry lock (keeps HTTP responsive). */
+async function swapInstalledPluginTree(
+  config: BridgeConfig,
+  pluginId: string,
+  fetchedDir: string,
+): Promise<string> {
+  const dest = installDir(config, pluginId);
+  await yieldToEventLoop();
+  await fs.promises.rm(dest, { recursive: true, force: true });
+  await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+  await fs.promises.rename(fetchedDir, dest);
+  await yieldToEventLoop();
+  return dest;
 }
 
 /** Breathing room between marketplace git fetches so HTTP handlers stay responsive. */
@@ -487,11 +502,26 @@ async function resolveCatalogEntry(
   config: BridgeConfig,
   marketplaceId: string,
   name: string,
+  opts?: { refresh?: boolean },
 ): Promise<{ marketplace: MarketplaceDef; entry: CatalogEntry }> {
   const reg = readRegistry(config);
   const m = reg.marketplaces.find((x) => x.id === marketplaceId);
   if (!m) throw new ApiError(404, "marketplace not found");
-  let entry = (await loadCatalog(config, m).catch(() => [])).find((e) => e.name === name);
+  let catalogEntries = await loadCatalog(config, m, opts?.refresh === true).catch(() => []);
+  if (!catalogEntries.length && opts?.refresh) {
+    catalogEntries = await loadCatalog(config, m, false).catch(() => []);
+  }
+  if (opts?.refresh && catalogEntries.length) {
+    pluginsCatalogIndex?.marketplaces.set(m.id, catalogEntries);
+    await withRegistryLock(async () => {
+      const reg2 = readRegistry(config);
+      const cur = reg2.marketplaces.find((x) => x.id === marketplaceId);
+      if (!cur) return;
+      cur.lastRefreshed = new Date().toISOString();
+      writeRegistry(config, reg2);
+    });
+  }
+  let entry = catalogEntries.find((e) => e.name === name);
   if (!entry) {
     entry = discoverCliCacheCatalog(config).find(
       (e) => e.marketplaceId === marketplaceId && e.name === name,
@@ -513,7 +543,7 @@ export type InstallPluginOptions = {
   skipDeploy?: boolean;
   /** Install as an extra instance under this name (own config and MCP keys; MCP servers only). */
   instanceName?: string;
-  /** Return once registered; deploy and setup.sh run afterwards (see `getPluginDeployStatus`). */
+  /** Return once registered; fetch, deploy and setup.sh run afterwards (see `getPluginDeployStatus`). */
   background?: boolean;
 };
 
@@ -553,6 +583,51 @@ function runPluginSetup(root: string, env: Record<string, string>): Promise<void
   });
 }
 
+async function runBackgroundDeployWork(
+  config: BridgeConfig,
+  plugin: InstalledPlugin,
+  status: PluginDeployStatus,
+  current: () => boolean,
+): Promise<void> {
+  try {
+    status.state = "deploying";
+    status.step = "config";
+    if (!status.mcpKeys.length) status.mcpKeys = pluginMcpKeys(config, plugin);
+    const toDeploy = await withRegistryLock(() => {
+      const reg = readRegistry(config);
+      const p = reg.plugins.find((x) => x.id === plugin.id);
+      if (!p || !current()) return undefined;
+      return { ...p, config: { ...p.config, env: { ...p.config.env }, headers: { ...p.config.headers } } };
+    });
+    if (!toDeploy || !current()) return;
+    await yieldToEventLoop();
+    const deployedItems = await deployInstalledPluginAsync(toDeploy, config);
+    const deployed = await withRegistryLock(() => {
+      const reg = readRegistry(config);
+      const p = reg.plugins.find((x) => x.id === plugin.id);
+      if (!p || !current()) return undefined;
+      p.deployed = deployedItems;
+      writeRegistry(config, reg);
+      return p;
+    });
+    if (!deployed || !current()) return;
+    status.mcpKeys = [...new Set([...status.mcpKeys, ...(deployed.deployed?.mcpServers ?? [])])];
+    if (deployed.enabled) {
+      status.step = "setup";
+      await runPluginSetup(installDir(config, plugin.id), deployed.config.env);
+    }
+    status.state = "deployed";
+  } catch (err) {
+    status.state = "failed";
+    status.error = err instanceof Error ? err.message : String(err);
+    console.warn(`[cursor-api-proxy] plugin deploy ${plugin.id} failed: ${status.error}`);
+  } finally {
+    status.step = undefined;
+    status.finishedAt = Date.now();
+    if (current()) refreshMcpStatusAfterDeploy(config);
+  }
+}
+
 function startBackgroundDeploy(config: BridgeConfig, plugin: InstalledPlugin): void {
   const status: PluginDeployStatus = {
     state: "deploying",
@@ -562,31 +637,88 @@ function startBackgroundDeploy(config: BridgeConfig, plugin: InstalledPlugin): v
   };
   setPluginDeployStatus(plugin.id, status);
   const current = () => getPluginDeployStatus(plugin.id) === status;
+  void runBackgroundDeployWork(config, plugin, status, current);
+}
+
+function startBackgroundInstall(
+  config: BridgeConfig,
+  plugin: InstalledPlugin,
+  ctx: {
+    marketplaceId: string;
+    catalogName: string;
+    isInstance: boolean;
+  },
+): void {
+  const status: PluginDeployStatus = {
+    state: "installing",
+    step: "fetch",
+    mcpKeys: [],
+    startedAt: Date.now(),
+  };
+  setPluginDeployStatus(plugin.id, status);
+  const current = () => getPluginDeployStatus(plugin.id) === status;
   void (async () => {
     try {
-      const deployed = await withRegistryLock(async () => {
+      const { marketplace, entry } = await resolveCatalogEntry(
+        config,
+        ctx.marketplaceId,
+        ctx.catalogName,
+      );
+      if (!current()) return;
+      await withRegistryLock(() => {
         const reg = readRegistry(config);
         const p = reg.plugins.find((x) => x.id === plugin.id);
-        if (!p || !current()) return undefined;
-        p.deployed = await deployInstalledPluginAsync(p, config);
+        if (!p || !current()) return;
+        p.version = entry.version;
+        p.description = entry.description;
+        p.source = entry.source;
         writeRegistry(config, reg);
-        return p;
       });
-      if (!deployed) return;
-      status.mcpKeys = [...new Set([...status.mcpKeys, ...(deployed.deployed?.mcpServers ?? [])])];
-      if (deployed.enabled) {
-        status.step = "setup";
-        await runPluginSetup(installDir(config, plugin.id), deployed.config.env);
+      if (!current()) return;
+      const fetched = await fetchPluginSource(config, marketplace, entry.source);
+      try {
+        if (!current()) return;
+        if (ctx.isInstance) {
+          const serverNames = Object.keys(analyzePlugin(fetched.dir).mcpServers);
+          if (!serverNames.length) {
+            throw new ApiError(400, "plugin has no MCP servers; extra instances only apply to MCP plugins");
+          }
+          await withRegistryLock(() => {
+            const reg = readRegistry(config);
+            const p = reg.plugins.find((x) => x.id === plugin.id);
+            if (!p || !current()) return;
+            const used = new Set(
+              reg.plugins.filter((x) => x.id !== plugin.id).flatMap((x) => pluginMcpKeys(config, x)),
+            );
+            const clash = serverNames.map((s) => mcpKey(p.name, s)).find((k) => used.has(k));
+            if (clash) throw new ApiError(409, `MCP name already in use: ${clash}`, { code: "name_taken" });
+          });
+        }
+        if (!current()) return;
+        await swapInstalledPluginTree(config, plugin.id, fetched.dir);
+        let ready: InstalledPlugin | undefined;
+        await withRegistryLock(() => {
+          const reg = readRegistry(config);
+          const p = reg.plugins.find((x) => x.id === plugin.id);
+          if (!p || !current()) return;
+          p.commit = fetched.commit;
+          p.updatedAt = new Date().toISOString();
+          status.mcpKeys = pluginMcpKeys(config, p);
+          writeRegistry(config, reg);
+          ready = p;
+        });
+        if (!ready || !current()) return;
+        await runBackgroundDeployWork(config, ready, status, current);
+      } finally {
+        fetched.cleanup();
       }
-      status.state = "deployed";
     } catch (err) {
+      if (!current()) return;
       status.state = "failed";
       status.error = err instanceof Error ? err.message : String(err);
-      console.warn(`[cursor-api-proxy] plugin deploy ${plugin.id} failed: ${status.error}`);
-    } finally {
       status.step = undefined;
       status.finishedAt = Date.now();
-      if (current()) refreshMcpStatusAfterDeploy(config);
+      console.warn(`[cursor-api-proxy] plugin install ${plugin.id} failed: ${status.error}`);
     }
   })();
 }
@@ -598,6 +730,117 @@ function pluginMcpKeys(config: BridgeConfig, p: InstalledPlugin): string[] {
   } catch {
     return p.deployed?.mcpServers ?? [];
   }
+}
+
+function ownedAppsForPlugin(config: BridgeConfig, plugin: InstalledPlugin): string[] {
+  if (isPluginInstance(plugin)) return [];
+  const root = installDir(config, plugin.id);
+  if (!fs.existsSync(root)) return [];
+  return analyzePlugin(root).ownedApps;
+}
+
+async function removeOwnedApps(config: BridgeConfig, names: string[]): Promise<void> {
+  if (!names.length) return;
+  const appsDir = appsDirOf(config);
+  for (const name of names) {
+    try {
+      await deleteApp(appsDir, name);
+    } catch (e) {
+      console.error(`plugin owned app "${name}": could not remove: ${(e as Error).message}`);
+    }
+  }
+}
+
+async function deployOwnedApps(
+  config: BridgeConfig,
+  pluginRoot: string,
+  names: string[],
+): Promise<void> {
+  if (!names.length) return;
+  const appsDir = appsDirOf(config);
+  for (const name of names) {
+    const sourceDir = path.join(pluginRoot, "apps", name);
+    try {
+      if (!fs.existsSync(path.join(sourceDir, "index.html"))) {
+        console.warn(
+          `plugin owned app "${name}": missing ${path.join("apps", name, "index.html")}, skipped`,
+        );
+        continue;
+      }
+      const result = deployAppFromSource(appsDir, name, sourceDir, config.workspace);
+      if (!result.ok) {
+        console.warn(`plugin owned app "${name}": deploy failed: ${result.error}`);
+      }
+    } catch (e) {
+      console.warn(`plugin owned app "${name}": deploy error: ${(e as Error).message}`);
+    }
+  }
+}
+
+function assertPluginNotLifecycleBusy(id: string): void {
+  const st = getPluginDeployStatus(id);
+  if (st?.state === "installing" || st?.state === "deploying") {
+    throw new ApiError(409, "plugin install or update already in progress", { code: "plugin_busy" });
+  }
+}
+
+function startBackgroundUpdate(config: BridgeConfig, plugin: InstalledPlugin): void {
+  const status: PluginDeployStatus = {
+    state: "installing",
+    step: "fetch",
+    mcpKeys: pluginMcpKeys(config, plugin),
+    startedAt: Date.now(),
+  };
+  setPluginDeployStatus(plugin.id, status);
+  const current = () => getPluginDeployStatus(plugin.id) === status;
+  const catalogName = plugin.baseName ?? plugin.name;
+  void (async () => {
+    try {
+      const ownedApps = ownedAppsForPlugin(config, plugin);
+      const { marketplace, entry } = await resolveCatalogEntry(
+        config,
+        plugin.marketplaceId,
+        catalogName,
+        { refresh: true },
+      );
+      if (!current()) return;
+      await removeOwnedApps(config, ownedApps);
+      if (!current()) return;
+      const fetched = await fetchPluginSource(config, marketplace, entry.source);
+      try {
+        if (!current()) return;
+        await swapInstalledPluginTree(config, plugin.id, fetched.dir);
+        const dest = installDir(config, plugin.id);
+        let ready: InstalledPlugin | undefined;
+        await withRegistryLock(() => {
+          const reg = readRegistry(config);
+          const p = reg.plugins.find((x) => x.id === plugin.id);
+          if (!p || !current()) return;
+          p.version = entry.version;
+          p.description = entry.description;
+          p.commit = fetched.commit;
+          p.source = entry.source;
+          p.updatedAt = new Date().toISOString();
+          status.mcpKeys = pluginMcpKeys(config, p);
+          writeRegistry(config, reg);
+          ready = p;
+        });
+        if (!ready || !current()) return;
+        await deployOwnedApps(config, dest, analyzePlugin(dest).ownedApps);
+        if (!current()) return;
+        await runBackgroundDeployWork(config, ready, status, current);
+      } finally {
+        fetched.cleanup();
+      }
+    } catch (err) {
+      if (!current()) return;
+      status.state = "failed";
+      status.error = err instanceof Error ? err.message : String(err);
+      status.step = undefined;
+      status.finishedAt = Date.now();
+      console.warn(`[cursor-api-proxy] plugin update ${plugin.id} failed: ${status.error}`);
+    }
+  })();
 }
 
 function suggestInstanceName(
@@ -623,8 +866,8 @@ export async function installPlugin(
     opts.instanceName === undefined ? name : assertSafeName("instance name", opts.instanceName);
   const isInstance = instanceName !== name;
   const id = pluginId(marketplaceId, instanceName);
-  const installed = await withRegistryLock(async () => {
-    const reg = readRegistry(config);
+
+  const reserveInstallSlot = (reg: ReturnType<typeof readRegistry>) => {
     if (reg.plugins.some((p) => p.id === id)) {
       if (opts.instanceName !== undefined) {
         throw new ApiError(409, `name already in use: ${instanceName}`, { code: "name_taken" });
@@ -641,6 +884,45 @@ export async function installPlugin(
     if (reg.cliSyncBlocked?.length) {
       reg.cliSyncBlocked = reg.cliSyncBlocked.filter((x) => x !== id);
     }
+  };
+
+  if (opts.background && !opts.skipDeploy) {
+    const plugin = await withRegistryLock(async () => {
+      const reg = readRegistry(config);
+      const m = reg.marketplaces.find((x) => x.id === marketplaceId);
+      if (!m) throw new ApiError(404, "marketplace not found");
+      reserveInstallSlot(reg);
+      const now = new Date().toISOString();
+      const stub: InstalledPlugin = {
+        id,
+        name: instanceName,
+        ...(isInstance ? { baseName: name } : {}),
+        marketplaceId,
+        version: "…",
+        source: { kind: "path", path: "" },
+        installedAt: now,
+        updatedAt: now,
+        enabled: true,
+        config: emptyConfig(),
+        deployed: {
+          skills: [],
+          commands: [],
+          agents: [],
+          mcpServers: [],
+          warnings: [],
+        },
+      };
+      reg.plugins.push(stub);
+      writeRegistry(config, reg);
+      return stub;
+    });
+    startBackgroundInstall(config, plugin, { marketplaceId, catalogName: name, isInstance });
+    return plugin;
+  }
+
+  const installed = await withRegistryLock(async () => {
+    const reg = readRegistry(config);
+    reserveInstallSlot(reg);
     const { marketplace, entry } = await resolveCatalogEntry(config, marketplaceId, name);
     const fetched = await fetchPluginSource(config, marketplace, entry.source);
     try {
@@ -690,23 +972,52 @@ export async function installPlugin(
       fetched.cleanup();
     }
   });
-  if (opts.background && !opts.skipDeploy) startBackgroundDeploy(config, installed);
   return installed;
 }
 
-export async function updatePlugin(config: BridgeConfig, id: string): Promise<InstalledPlugin> {
-  const updated = await withRegistryLock(async () => {
+export type UpdatePluginOptions = {
+  /** Return once registered; marketplace refresh, fetch, apps and deploy run afterwards. */
+  background?: boolean;
+};
+
+export async function updatePlugin(
+  config: BridgeConfig,
+  id: string,
+  opts: UpdatePluginOptions = {},
+): Promise<InstalledPlugin> {
+  if (opts.background) {
+    const plugin = await withRegistryLock(async () => {
+      const reg = readRegistry(config);
+      const p = reg.plugins.find((x) => x.id === id);
+      if (!p) throw new ApiError(404, "plugin not installed");
+      assertPluginNotLifecycleBusy(id);
+      return p;
+    });
+    startBackgroundUpdate(config, plugin);
+    return plugin;
+  }
+
+  const pluginRef = await withRegistryLock(async () => {
     const reg = readRegistry(config);
     const plugin = reg.plugins.find((p) => p.id === id);
     if (!plugin) throw new ApiError(404, "plugin not installed");
-    const { marketplace, entry } = await resolveCatalogEntry(
-      config,
-      plugin.marketplaceId,
-      plugin.baseName ?? plugin.name,
-    );
-    const fetched = await fetchPluginSource(config, marketplace, entry.source);
-    try {
-      const dest = installDir(config, id);
+    return plugin;
+  });
+  const ownedApps = ownedAppsForPlugin(config, pluginRef);
+  const { marketplace, entry } = await resolveCatalogEntry(
+    config,
+    pluginRef.marketplaceId,
+    pluginRef.baseName ?? pluginRef.name,
+    { refresh: true },
+  );
+  await removeOwnedApps(config, ownedApps);
+  const fetched = await fetchPluginSource(config, marketplace, entry.source);
+  try {
+    const dest = installDir(config, id);
+    const updated = await withRegistryLock(async () => {
+      const reg = readRegistry(config);
+      const plugin = reg.plugins.find((p) => p.id === id);
+      if (!plugin) throw new ApiError(404, "plugin not installed");
       fs.rmSync(dest, { recursive: true, force: true });
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.renameSync(fetched.dir, dest);
@@ -718,11 +1029,12 @@ export async function updatePlugin(config: BridgeConfig, id: string): Promise<In
       plugin.deployed = deployInstalledPlugin(plugin, config);
       writeRegistry(config, reg);
       return plugin;
-    } finally {
-      fetched.cleanup();
-    }
-  });
-  return retryFailedDeploy(config, updated);
+    });
+    await deployOwnedApps(config, dest, analyzePlugin(dest).ownedApps);
+    return retryFailedDeploy(config, updated);
+  } finally {
+    fetched.cleanup();
+  }
 }
 
 export async function uninstallPlugin(config: BridgeConfig, id: string): Promise<void> {
@@ -802,24 +1114,32 @@ export async function patchPluginConfig(
 }
 
 export async function redeployAll(config: BridgeConfig): Promise<{ count: number }> {
-  return withRegistryLock(async () => {
+  const plugins = await withRegistryLock(async () => {
     await yieldToEventLoop();
-    const reg = readRegistry(config);
-    let n = 0;
-    let first = true;
-    for (const plugin of reg.plugins) {
-      if (!first) {
-        await pauseForHttpResponsiveness();
-      }
-      first = false;
-      await yieldToEventLoop();
-      plugin.deployed = await deployInstalledPluginAsync(plugin, config);
-      n++;
-      await yieldToEventLoop();
-    }
-    writeRegistry(config, reg);
-    return { count: n };
+    return [...readRegistry(config).plugins];
   });
+  let n = 0;
+  let first = true;
+  for (const plugin of plugins) {
+    if (!first) await pauseForHttpResponsiveness();
+    first = false;
+    await yieldToEventLoop();
+    const snapshot = {
+      ...plugin,
+      config: { ...plugin.config, env: { ...plugin.config.env }, headers: { ...plugin.config.headers } },
+    };
+    const deployed = await deployInstalledPluginAsync(snapshot, config);
+    await withRegistryLock(async () => {
+      const reg = readRegistry(config);
+      const p = reg.plugins.find((x) => x.id === plugin.id);
+      if (!p) return;
+      p.deployed = deployed;
+      writeRegistry(config, reg);
+    });
+    n++;
+    await yieldToEventLoop();
+  }
+  return { count: n };
 }
 
 export function getInstalledPlugins(config: BridgeConfig): InstalledPlugin[] {

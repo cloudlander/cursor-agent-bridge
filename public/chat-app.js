@@ -6893,10 +6893,17 @@
     }
   }
 
-  /** Small modal with one button per option; resolves to the chosen value (the first option is focused) or null. */
-  function pickOption({ title, note = '', options }) {
+  /** Export dialog: pick a format and optionally include the agent's reasoning trace. Resolves to { format, includeReasoning } or null. */
+  function pickExportOptions(hasReasoning) {
     return new Promise(resolve => {
+      let format = 'json';
+      let includeReasoning = false;
       let backdrop;
+      const choiceBtns = [];
+      const sync = () => {
+        for (const b of choiceBtns) b.classList.toggle('chat-move-choice-default', b.dataset.value === format);
+        reasoningCheck.checked = includeReasoning;
+      };
       const finish = value => {
         document.removeEventListener('keydown', onKey, true);
         backdrop.remove();
@@ -6907,28 +6914,48 @@
         e.stopPropagation();
         finish(null);
       };
+      const reasoningCheck = el('input', { type: 'checkbox', class: 'chat-move-reasoning-check' });
+      reasoningCheck.checked = false;
+      reasoningCheck.disabled = !hasReasoning;
+      reasoningCheck.addEventListener('change', () => { includeReasoning = reasoningCheck.checked; });
       backdrop = el('div', {
         class: 'chat-move-backdrop',
         onclick: e => { if (e.target === backdrop) finish(null); },
       },
-        el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
-          el('h2', { class: 'chat-move-title' }, title),
-          note ? el('p', { class: 'chat-move-note' }, note) : null,
+        el('div', { class: 'chat-move-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Export chat' },
+          el('h2', { class: 'chat-move-title' }, 'Export chat'),
+          el('p', { class: 'chat-move-note' }, 'JSON keeps the full structure and can be imported again. Attachments and generated files are not included.'),
           el('div', { class: 'chat-move-list' },
-            ...options.map(o => el('button', {
-              type: 'button',
-              class: 'chat-move-choice',
-              onclick: () => finish(o.value),
-            }, o.label)),
+            ...[{ label: 'JSON (default)', value: 'json' }, { label: 'Markdown', value: 'md' }].map(o => {
+              const b = el('button', {
+                type: 'button',
+                class: 'chat-move-choice',
+                onclick: () => { format = o.value; sync(); },
+              }, o.label);
+              b.dataset.value = o.value;
+              choiceBtns.push(b);
+              return b;
+            }),
+          ),
+          el('label', { class: 'chat-move-reasoning' },
+            reasoningCheck,
+            el('span', { class: 'chat-move-reasoning-text' },
+              'Include agent reasoning',
+              el('span', { class: 'chat-move-note' }, hasReasoning
+                ? 'Export each assistant reply with its "Thought process" trace — the complete record of how the agent arrived at the answer.'
+                : 'No agent reasoning in this chat.'),
+            ),
           ),
           el('div', { class: 'chat-move-foot' },
             el('button', { type: 'button', class: 'btn small', onclick: () => finish(null) }, 'Cancel'),
+            el('button', { type: 'button', class: 'btn small primary', onclick: () => finish({ format, includeReasoning }) }, 'Export'),
           ),
         ),
       );
+      sync();
       document.addEventListener('keydown', onKey, true);
       document.body.appendChild(backdrop);
-      backdrop.querySelector('.chat-move-choice')?.focus();
+      choiceBtns[0]?.focus();
     });
   }
 
@@ -6938,20 +6965,16 @@
       toast('Nothing to export yet');
       return;
     }
-    const format = await pickOption({
-      title: 'Export chat',
-      note: 'JSON keeps the full structure and can be imported again. Attachments and generated files are not included.',
-      options: [
-        { label: 'JSON (default)', value: 'json' },
-        { label: 'Markdown', value: 'md' },
-      ],
-    });
-    if (!format) return;
+    const hasReasoning = t.messages.some(m => m.role === 'assistant' && m.reasoning);
+    const opts = await pickExportOptions(hasReasoning);
+    if (!opts) return;
     const title = threadTitle(t);
     const transfer = window.ChatTransfer;
-    const isJson = format === 'json';
+    const isJson = opts.format === 'json';
     const blob = new Blob(
-      [isJson ? transfer.chatToJson(t, title) : transfer.chatToMarkdown(t, title)],
+      [isJson
+        ? transfer.chatToJson(t, title, { includeReasoning: opts.includeReasoning })
+        : transfer.chatToMarkdown(t, title, { includeReasoning: opts.includeReasoning })],
       { type: isJson ? 'application/json' : 'text/markdown' },
     );
     const a = el('a', {

@@ -19,10 +19,12 @@
     return (messages || []).filter(m => !m.streaming && (m.content || m.attachments?.length));
   }
 
-  function chatToJson(thread, title) {
+  function chatToJson(thread, title, opts = {}) {
+    const includeReasoning = !!opts.includeReasoning;
     const messages = exportableMessages(thread.messages).map(m => {
       const out = { role: m.role, content: exportMessageContent(m) };
       for (const key of KEPT_FIELDS) {
+        if (key === 'reasoning' && !includeReasoning) continue;
         if (m[key] !== undefined && m[key] !== null && m[key] !== false) out[key] = m[key];
       }
       return out;
@@ -38,14 +40,20 @@
     }, null, 2);
   }
 
-  function chatToMarkdown(thread, title) {
-    return [`# ${title}`, '']
-      .concat(
-        exportableMessages(thread.messages)
-          .filter(m => m.content)
-          .map(m => `## ${m.role === 'user' ? 'You' : 'Agent'}\n\n${m.content}\n`),
-      )
-      .join('\n');
+  function chatToMarkdown(thread, title, opts = {}) {
+    const includeReasoning = !!opts.includeReasoning;
+    const parts = [`# ${title}`, ''];
+    for (const m of exportableMessages(thread.messages)) {
+      const role = m.role === 'user' ? 'You' : 'Agent';
+      const sections = [];
+      if (includeReasoning && m.role === 'assistant' && m.reasoning) {
+        sections.push(`> **Thought process**\n> ${String(m.reasoning).trim().replace(/\n/g, '\n> ')}`);
+      }
+      if (m.content) sections.push(m.content);
+      if (!sections.length) continue;
+      parts.push(`## ${role}\n\n${sections.join('\n\n')}\n`);
+    }
+    return parts.join('\n');
   }
 
   /** Returns `{ title, model, mode, messages }` or throws an Error with a readable message. */

@@ -29,7 +29,8 @@ import {
   McpDirectError,
 } from "./mcp-direct.js";
 import { providerIdForConfigDir, getProvider } from "./providers/registry.js";
-import { getToolsSnapshot } from "./tools-manager.js";
+import { deleteSkill, getToolsSnapshot, readSkill, saveSkill } from "./tools-manager.js";
+import { ApiError } from "./plugins/store.js";
 import { resolveWorkspace } from "./workspace.js";
 import {
   AGENTS_MD_NAME,
@@ -58,6 +59,7 @@ const MIN_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
 const SSE_PING_MS = 15_000;
 const JOB_PATH = /^\/internal\/agent\/jobs\/([A-Za-z0-9-]+)(\/events)?$/;
+const SKILL_PATH = /^\/internal\/agent\/skills(?:\/([^/]+))?$/;
 const MCP_TOOLS_PATH = /^\/internal\/mcp\/servers\/([^/]+)\/tools(?:\/([^/]+))?$/;
 const WORKSPACE_PATH = /^\/internal\/workspaces\/([^/]+)$/;
 const MODES: readonly CursorExecutionMode[] = ["agent", "ask", "plan"];
@@ -520,6 +522,42 @@ export function createInternalApiHandler(
             mcp: snapshot.mcp.map((m) => ({ name: m.name, status: m.status, enabled: m.enabled })),
             skills: snapshot.skills.map((sk) => ({ name: sk.name })),
           });
+        }
+
+        const skillMatch = SKILL_PATH.exec(pathname);
+        if (skillMatch) {
+          try {
+            const skillName = skillMatch[1] ? decodeURIComponent(skillMatch[1]) : undefined;
+            if (!skillName && req.method === "GET") {
+              const snapshot = getToolsSnapshot(config);
+              return json(res, 200, {
+                skills: snapshot.skills.map((sk) => ({ name: sk.name, source: sk.source, editable: sk.editable })),
+              });
+            }
+            if (skillName && req.method === "GET") {
+              const skill = readSkill(skillName);
+              return json(res, 200, { skill });
+            }
+            if (skillName && req.method === "PUT") {
+              const body = await readJson(req, res);
+              if (!body) return;
+              if (typeof body.content !== "string") return fail(res, 400, "invalid_request", "content (string) required");
+              saveSkill(
+                config,
+                skillName,
+                body.content,
+                typeof body.description === "string" ? body.description : undefined,
+              );
+              return json(res, 200, { ok: true, skills: getToolsSnapshot(config).skills });
+            }
+            if (skillName && req.method === "DELETE") {
+              deleteSkill(config, skillName);
+              return json(res, 200, { ok: true, skills: getToolsSnapshot(config).skills });
+            }
+          } catch (error) {
+            if (error instanceof ApiError) return fail(res, error.status, "skill_error", error.message);
+            throw error;
+          }
         }
 
         if (req.method === "GET" && pathname === "/internal/mcp/servers") {

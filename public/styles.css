@@ -2959,6 +2959,11 @@ body.chat-right-panel-dragging * {
 .chat-move-foot { display: flex; justify-content: flex-end; }
 .chat-move-choice-default { border-color: var(--blue); }
 .chat-move-note { margin: 0; font-size: 12px; color: var(--muted, inherit); }
+.chat-move-reasoning { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; }
+.chat-move-reasoning-check { margin: 3px 0 0; cursor: pointer; }
+.chat-move-reasoning-check:disabled { cursor: default; }
+.chat-move-reasoning-text { display: flex; flex-direction: column; gap: 2px; }
+.chat-move-reasoning-text .chat-move-note { font-size: 11px; line-height: 1.4; }
 /* Zero-height row under the toolbar: the ⋯ button floats over the top-right of the message area. */
 .chat-menu-anchor { position: relative; height: 0; flex-shrink: 0; z-index: 60; }
 .chat-menu-anchor .chat-menu-wrap { position: absolute; top: 8px; right: 16px; }

@@ -1,10 +1,10 @@
-/** Background deploy state of installed plugins (in memory; a restart redeploys everything). */
-export type PluginDeployState = "deploying" | "deployed" | "failed";
+/** Background install/deploy state of installed plugins (in memory; a restart redeploys everything). */
+export type PluginDeployState = "installing" | "deploying" | "deployed" | "failed";
 
 export type PluginDeployStatus = {
   state: PluginDeployState;
-  /** `config`: writing MCP/skills config; `setup`: running the plugin's setup.sh. */
-  step?: "config" | "setup";
+  /** `fetch`: downloading plugin source; `config`: writing MCP/skills config; `setup`: running setup.sh. */
+  step?: "fetch" | "config" | "setup";
   /** MCP keys the plugin deploys (`plugin-<name>-<server>`). */
   mcpKeys: string[];
   startedAt: number;

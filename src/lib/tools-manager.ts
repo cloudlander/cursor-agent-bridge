@@ -552,12 +552,14 @@ export function listMcpTools(config: BridgeConfig, configDir?: string): McpToolI
     let status: McpHealth = "unknown";
     let statusDetail: string | undefined;
     if (!enabled) status = "disabled";
-    else if (deploy?.state === "deploying") {
+    else if (deploy?.state === "installing" || deploy?.state === "deploying") {
       status = "deploying";
       statusDetail =
-        deploy.step === "setup"
-          ? "Plugin is installing its dependencies (setup.sh)"
-          : "Plugin is being deployed";
+        deploy.state === "installing"
+          ? "Plugin is being installed"
+          : deploy.step === "setup"
+            ? "Plugin is installing its dependencies (setup.sh)"
+            : "Plugin is being deployed";
     } else if (deploy?.state === "failed") {
       status = "unavailable";
       statusDetail = `Plugin deploy failed: ${deploy.error ?? "unknown error"}`;

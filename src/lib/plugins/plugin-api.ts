@@ -28,7 +28,11 @@ import {
   updatePlugin,
 } from "./manager.js";
 import { getMcpLoginSession } from "./mcp-login-session.js";
-import { getPluginDeployStatus } from "./deploy-status.js";
+import {
+  getPluginDeployStatus,
+  listPluginDeployStatuses,
+  type PluginDeployStatus,
+} from "./deploy-status.js";
 const MAX_BODY = 1024 * 1024;
 const INSTALLED_PREFIX = "/api/plugins/installed/";
 
@@ -156,11 +160,12 @@ export async function handlePluginApi(
       }
     }
 
+    // Background install/update use the registry lock and must not block on the full
+    // CLI import + redeploy pass (GET init-status can show ready while writes still waited here).
     const mustAwaitInit =
-      needsWrite ||
-      (req.method === "POST" &&
-        (pathname === "/api/plugins/redeploy" ||
-          pathname === "/api/plugins/sync-cli-cache"));
+      req.method === "POST" &&
+      (pathname === "/api/plugins/redeploy" ||
+        pathname === "/api/plugins/sync-cli-cache");
     if (mustAwaitInit) {
       await waitForPluginsUiInitialized(config);
     }
@@ -196,6 +201,16 @@ export async function handlePluginApi(
         category: q.category,
       });
       return json(res, 200, catalog);
+    }
+
+    if (req.method === "GET" && pathname === "/api/plugins/lifecycle-status") {
+      const statuses: Record<string, PluginDeployStatus> = {};
+      let anyBusy = false;
+      for (const [id, st] of listPluginDeployStatuses()) {
+        statuses[id] = st;
+        if (st.state === "installing" || st.state === "deploying") anyBusy = true;
+      }
+      return json(res, 200, { statuses, anyBusy });
     }
 
     if (req.method === "GET" && pathname === "/api/plugins/installed") {
@@ -266,8 +281,10 @@ export async function handlePluginApi(
       if (req.method === "POST") {
         const body = (await readJsonBody(req)) as { action?: string; enabled?: boolean };
         if (body.action === "update") {
-          const plugin = await updatePlugin(config, id);
-          return json(res, 200, { plugin: { ...plugin, config: undefined } });
+          const plugin = await updatePlugin(config, id, { background: true });
+          return json(res, 200, {
+            plugin: { ...plugin, config: undefined, deployStatus: getPluginDeployStatus(id) },
+          });
         }
         if (body.action === "enable" || body.action === "disable") {
           const plugin = await setPluginEnabled(config, id, body.action === "enable");
