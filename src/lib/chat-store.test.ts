@@ -382,6 +382,25 @@ describe("syncWebThreadFromChatRequest", () => {
     expect(saved?.ts).toBe(1_700_000_000_000);
   });
 
+  it("keeps the model label of a stopped reply whose stored text no longer matches", async () => {
+    const config = makeTmpConfig();
+    const threadId = "sync-stopped-runinfo";
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [{ role: "user", content: "hi" }],
+    });
+    await syncWebThreadFromChatRequest(config, threadId, {
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "partial reply", runInfo: "Cursor/m1:agent" },
+        { role: "user", content: "again" },
+      ],
+    });
+    const saved = (await readChatStore(config)).threads
+      .find((t) => t.id === threadId)
+      ?.messages.find((m) => m.role === "assistant");
+    expect(saved?.runInfo).toBe("Cursor/m1:agent");
+  });
+
   it("keeps stored reviews on an assistant reply across a later sync", async () => {
     const config = makeTmpConfig();
     const threadId = "sync-reviews";

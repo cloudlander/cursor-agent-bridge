@@ -1101,6 +1101,7 @@ export async function handleChatCompletions(
           role: String(m.role),
           content: m.content,
           attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
+          ...(typeof m.runInfo === "string" ? { runInfo: m.runInfo } : {}),
           ...(hasStore && m.candidate === true
             ? { candidate: true, ...(m.picked === true ? { picked: true } : {}) }
             : {}),

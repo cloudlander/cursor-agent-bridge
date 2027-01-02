@@ -435,7 +435,7 @@
 
   /** First `max` bytes of a response as text (the rest is not downloaded). */
   async function readTextCapped(url, max) {
-    const res = await fetch(url, { credentials: 'same-origin' });
+    const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const reader = res.body.getReader();
     const chunks = [];
@@ -5441,6 +5441,8 @@
   }
 
   const MODELS_LOAD_PROGRESS_DELAY_MS = 280;
+  /** Give up on a hung model list so the "Switching account…" overlay cannot stay forever. */
+  const MODELS_LOAD_TIMEOUT_MS = 60_000;
   const PAGE_LOAD_DEFAULT_TITLE = 'Loading chat…';
   const ACCOUNT_SWITCH_LOAD_TITLE = 'Switching account…';
 
@@ -5747,10 +5749,14 @@
     syncRpcSpinner();
   }
 
+  let accountSwitchOverlayShown = false;
+
   function setAccountSwitchLoading(on) {
     if (on) {
+      accountSwitchOverlayShown = true;
       setChatPageLoading(true, { title: ACCOUNT_SWITCH_LOAD_TITLE, blocking: true });
-    } else {
+    } else if (accountSwitchOverlayShown) {
+      accountSwitchOverlayShown = false;
       setChatPageLoading(false);
     }
   }
@@ -5870,6 +5876,7 @@
     if (showProgress) setAccountSwitchLoading(false);
 
     if (!dir) {
+      setAccountSwitchLoading(false);
       state.models = [];
       state.modelModes = null;
       state.modelChoices = [];
@@ -5883,8 +5890,10 @@
       }, MODELS_LOAD_PROGRESS_DELAY_MS);
     }
     const qs = `?configDir=${encodeURIComponent(dir)}`;
+    const ctrl = new AbortController();
+    const abortTimer = setTimeout(() => ctrl.abort(), MODELS_LOAD_TIMEOUT_MS);
     try {
-      const r = await apiFetch(`/api/agent/models${qs}`);
+      const r = await apiFetch(`/api/agent/models${qs}`, { signal: ctrl.signal });
       if (!r.ok) throw new Error(String(r.status));
       const data = await r.json();
       if (seq !== state.modelsLoadSeq) return;
@@ -5899,12 +5908,14 @@
       state.modelModes = null;
       state.modelChoices = [];
     } finally {
+      clearTimeout(abortTimer);
       if (seq === state.modelsLoadSeq) {
         if (state.modelsLoadProgressTimer) {
           clearTimeout(state.modelsLoadProgressTimer);
           state.modelsLoadProgressTimer = null;
         }
-        if (showProgress) setAccountSwitchLoading(false);
+        // The overlay may have been raised by an earlier (superseded) switch request.
+        setAccountSwitchLoading(false);
         renderModelOptions();
         renderModeOptions();
       }
@@ -5973,7 +5984,8 @@
   }
 
   function mapMessageForApi(m) {
-    const base = { role: m.role };
+    // runInfo lets the server keep the model label of a stopped reply whose text it cannot match.
+    const base = { role: m.role, ...(m.role === 'assistant' && m.runInfo ? { runInfo: m.runInfo } : {}) };
     const attachments = Array.isArray(m.attachments) ? m.attachments : [];
     if (!attachments.length) {
       return { ...base, content: m.content };

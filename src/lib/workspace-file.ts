@@ -414,7 +414,7 @@ function writeFileResponse(
   const headers: http.OutgoingHttpHeaders = {
     "content-type": mime,
     "content-length": stat.size,
-    "cache-control": "public, max-age=3600",
+    "cache-control": "no-cache",
     "x-content-type-options": "nosniff",
   };
   if (asDownload) {

@@ -1181,6 +1181,7 @@ export type WebThreadSyncMessage = {
   content?: unknown;
   candidate?: boolean;
   picked?: boolean;
+  runInfo?: string;
   attachments?: Array<{
     name?: string;
     mimeType?: string;
@@ -1290,6 +1291,9 @@ export function webThreadMessagesFromApiBody(
         content: content.trim(),
         attachments,
         ts: now,
+        ...(role === "assistant" && typeof m.runInfo === "string" && m.runInfo.trim()
+          ? { runInfo: m.runInfo.trim().slice(0, 120) }
+          : {}),
         ...(role === "assistant" && m.candidate === true
           ? { candidate: true, ...(m.picked === true ? { picked: true } : {}) }
           : {}),
@@ -1354,7 +1358,7 @@ export async function syncWebThreadFromChatRequest(
         ...(prev?.reasoning ? { reasoning: prev.reasoning } : {}),
         ...(typeof prev?.durationMs === "number" ? { durationMs: prev.durationMs } : {}),
         ...(typeof prev?.thinkMs === "number" ? { thinkMs: prev.thinkMs } : {}),
-        ...(prev?.runInfo ? { runInfo: prev.runInfo } : {}),
+        ...(prev?.runInfo || m.runInfo ? { runInfo: prev?.runInfo ?? m.runInfo } : {}),
         ...(prev?.reviews?.length ? { reviews: prev.reviews } : {}),
         ...(m.candidate ? { candidate: true, ...(m.picked ? { picked: true } : {}) } : {}),
         ...(attachments?.length ? { attachments } : {}),
